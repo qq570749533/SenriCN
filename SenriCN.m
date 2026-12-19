@@ -98,6 +98,7 @@ static BOOL SNClassNameAllowed(NSString *name) {
 }
 
 static UIViewController *SNTopVisibleVC(void) {
+    if (![NSThread isMainThread]) return nil;
     UIWindow *key = nil, *fallback = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
@@ -195,9 +196,20 @@ static BOOL SNVCIsSystemSettings(UIViewController *vc) {
     return NO;
 }
 
+// 第三方 tweak 自己的设置控制器：既不是 Senri 页面，也不属于系统设置族（PS* / 系统列表控制器）。
+// 例如 MemTrim 的 MTPreferencesController / MTContactController。这类页面一律不翻译、不遍历，
+// 避免汉化包误改动别的插件设置页，也避免在别的插件页面上做全窗口递归扫描。
+static BOOL SNVCIsThirdPartyTweak(UIViewController *vc) {
+    if (!vc) return NO;
+    if (SNVCAllowed(vc)) return NO;
+    if (SNVCIsSystemSettings(vc)) return NO;
+    return YES;
+}
+
 // 任意窗口的最上层页面里是否有 Senri（左滑动作的浮层可能挂在一个没有 rootViewController 的独立窗口上，
 // responder 链断掉，只能反查全窗口）
 static BOOL SNAnyWindowHasSenri(void) {
+    if (![NSThread isMainThread]) return NO;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
@@ -219,8 +231,13 @@ static BOOL SNContextAllowed(UIView *view) {
         }
         responder = [responder nextResponder];
     }
-    // 链上没有控制器，或链上的控制器不属于 Senri：只要不是系统设置页，就再反查所有窗口
-    if (firstVC && SNVCIsSystemSettings(firstVC)) return NO;
+    // 链上能定位到控制器时：系统页拒绝；第三方 tweak 控制器（非 Senri）直接拒绝，
+    // 不再反查全窗口 / 最上层页面。那条回退只在链上根本没有控制器（cell 配置阶段、
+    // 浮层挂独立窗口）时才需要，避免在别的插件页面上做全窗口递归扫描。
+    if (firstVC) {
+        if (SNVCIsSystemSettings(firstVC)) return NO;
+        if (SNVCIsThirdPartyTweak(firstVC)) return NO;
+    }
     if (SNAnyWindowHasSenri()) return YES;
     return SNVCChainAllowed(SNTopVisibleVC(), 0);
 }
@@ -405,6 +422,7 @@ static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
 
 static void (*sn_orig_UINavigationItem_setTitle)(id, SEL, NSString *);
 static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UINavigationItem_setTitle(self, _cmd, title);
     sn_orig_UINavigationItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
@@ -418,6 +436,7 @@ static id sn_UITabBarItem_init(id self, SEL _cmd, NSString *title, UIImage *imag
 
 static void (*sn_orig_UITabBarItem_setTitle)(id, SEL, NSString *);
 static void sn_UITabBarItem_setTitle(id self, SEL _cmd, NSString *title) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UITabBarItem_setTitle(self, _cmd, title);
     sn_orig_UITabBarItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
@@ -675,7 +694,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.2.0" forKey:@"version"];
+    [marker setObject:@"1.2.1" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
