@@ -1,10 +1,13 @@
 // SenriCN —— Senri 简体中文汉化（运行时字符串替换）
 // 目标进程：com.apple.Preferences
 //
-// 实现方式与原包 Senri_CN.dylib 完全一致：不依赖 CydiaSubstrate / Logos，
-// 只用 libobjc 的 method_setImplementation + imp，链接 Foundation/UIKit 即可。
-// 这样在 rootless / roothide（/var/jb、.jbroot）环境下都不会因 substrate 路径
-// 不匹配而加载失败。
+// 判定方式与上游 Senri_CN.dylib 一致：只翻译“属于 Senri 自己控制器”的文字。
+// 上游把 9 个控制器类名 + UIButtonLabel 存在 __cfstring 里做比对，这里用同样的名单，
+// 但改用 containsString: 匹配（Swift 运行时类名带模块前缀，
+// 形如 SenriPreferencesHook.NotificationDetailListViewController，全等比较永远不命中）。
+//
+// 不依赖 CydiaSubstrate / Logos，只用 libobjc 的 method_setImplementation，
+// 因此 rootless / roothide（/var/jb、.jbroot）下都不会因 substrate 路径不匹配而加载失败。
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import "SenriCNStrings.h"
@@ -42,34 +45,122 @@ static NSAttributedString *SNTranslateAttr(NSAttributedString *attr) {
     return m;
 }
 
-#pragma mark - 系统设置页面判定（只排除，不限制）
+#pragma mark - 控制器白名单（与上游 __cfstring 前 9 条完全一致）
 
-// 判断一个控制器是不是“系统设置自己的页面”。只用于排除，避免把通用词改掉；
-// 认不出来的控制器一律照翻（与上游一致），所以不会出现整片英文。
-static BOOL SNClassIsSystemSettings(NSString *cls) {
-    if (cls.length == 0) return NO;
-    if ([cls hasPrefix:@"PS"]) return YES;                      // PSListController / PSUIPrefsListController 等
-    if ([cls containsString:@"PreferencesListController"]) return YES;
-    if ([cls containsString:@"SettingsListController"]) return YES;
+static BOOL SNClassNameAllowed(NSString *name) {
+    if (name.length == 0) return NO;
+
+    // Swift 类名以模块名开头，模块名本身就是 SenriPreferencesHook，这一条兜住绝大多数情况
+    if ([name containsString:@"Senri"]) return YES;
+
+    static NSArray<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @[ @"NotificationRecordsViewController",
+                   @"NotificationDetailListViewController",
+                   @"NotificationBlocklistViewController",
+                   @"RNotificationBlocklistViewController",
+                   @"SNRNotificationBlocklistViewController",
+                   @"ApplicationSelectorViewController",
+                   @"ImageViewerController",
+                   @"BulletinBoardController",
+                   @"PersonalOnboardingController" ];
+    });
+    for (NSString *n in names) {
+        if ([name containsString:n]) return YES;
+    }
     return NO;
 }
 
-static UIViewController *SNOwningViewController(UIView *view) {
+static UIViewController *SNTopVisibleVC(void) {
+    UIWindow *key = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.isKeyWindow) key = w;
+        }
+    }
+    if (!key) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (!key || w.windowLevel > key.windowLevel) key = w;
+            }
+        }
+    }
+    UIViewController *vc = key.rootViewController;
+    UIViewController *prev = nil;
+    while (vc && vc != prev) {
+        prev = vc;
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            UIViewController *v = ((UINavigationController *)vc).visibleViewController;
+            if (v && v != vc) { vc = v; continue; }
+        }
+        if ([vc isKindOfClass:[UITabBarController class]]) {
+            UIViewController *v = ((UITabBarController *)vc).selectedViewController;
+            if (v && v != vc) { vc = v; continue; }
+        }
+        if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
+        break;
+    }
+    return vc;
+}
+
+// 控制器是否属于 Senri：先看类名，再看它承载的视图类名 / 直接子视图类名（覆盖 SwiftUI 容器）
+static BOOL SNVCAllowed(UIViewController *vc) {
+    if (!vc) return NO;
+
+    static char kCacheKey;
+    NSNumber *cached = objc_getAssociatedObject(vc, &kCacheKey);
+    if (cached) return cached.boolValue;
+
+    BOOL ok = NO;
+    for (Class cls = [vc class]; cls; cls = class_getSuperclass(cls)) {
+        if (SNClassNameAllowed(NSStringFromClass(cls))) { ok = YES; break; }
+    }
+    if (!ok && vc.isViewLoaded) {
+        UIView *root = vc.view;
+        if (root && SNClassNameAllowed(NSStringFromClass([root class]))) ok = YES;
+        if (!ok && root) {
+            for (UIView *sub in root.subviews) {
+                if (SNClassNameAllowed(NSStringFromClass([sub class]))) { ok = YES; break; }
+            }
+        }
+    }
+    // SwiftUI 托管控制器：自身类名没有线索，交给“当前最上层页面”判断
+    if (!ok && [NSStringFromClass([vc class]) containsString:@"HostingController"]) {
+        UIViewController *top = SNTopVisibleVC();
+        if (top) {
+            for (Class cls = [top class]; cls; cls = class_getSuperclass(cls)) {
+                if (SNClassNameAllowed(NSStringFromClass(cls))) { ok = YES; break; }
+            }
+        }
+    }
+
+    objc_setAssociatedObject(vc, &kCacheKey, @(ok), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return ok;
+}
+
+// 视图所属页面是否属于 Senri：沿 nextResponder 找到第一个非容器控制器即为结论；
+// 完全不在视图层级里（cell 配置阶段）时，退回“当前最上层页面”。
+static BOOL SNContextAllowed(UIView *view) {
     UIResponder *responder = view;
-    while (responder) {
-        if ([responder isKindOfClass:[UIViewController class]]) return (UIViewController *)responder;
+    int guard = 0;
+    while (responder && guard++ < 64) {
+        if ([responder isKindOfClass:[UIViewController class]]) {
+            UIViewController *vc = (UIViewController *)responder;
+            if ([vc isKindOfClass:[UINavigationController class]]) {
+                UIViewController *v = ((UINavigationController *)vc).visibleViewController;
+                if (v && SNVCAllowed(v)) return YES;
+            } else if ([vc isKindOfClass:[UITabBarController class]]) {
+                if (SNVCAllowed(((UITabBarController *)vc).selectedViewController)) return YES;
+            } else {
+                return SNVCAllowed(vc);
+            }
+        }
         responder = [responder nextResponder];
     }
-    return nil;
-}
-
-static BOOL SNViewIsSystemSettings(UIView *view) {
-    UIViewController *vc = SNOwningViewController(view);
-    if (!vc) return NO;
-    for (Class cls = [vc class]; cls; cls = class_getSuperclass(cls)) {
-        if (SNClassIsSystemSettings(NSStringFromClass(cls))) return YES;
-    }
-    return NO;
+    return SNVCAllowed(SNTopVisibleVC());
 }
 
 #pragma mark - Hook 工具
@@ -88,13 +179,12 @@ static void SNReplaceClass(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     method_setImplementation(m, newImp);
 }
 
-#pragma mark - 视图树兜底扫描
+#pragma mark - 视图树扫描
 
 static void SNWalkView(UIView *view);
 
 static void SNTranslateLabelsIn(UIView *view) {
-    NSString *cls = NSStringFromClass([view class]);
-    if ([cls isEqualToString:@"UILabel"] || [cls isEqualToString:@"UIButtonLabel"] || [view isKindOfClass:[UILabel class]]) {
+    if ([view isKindOfClass:[UILabel class]]) {
         UILabel *label = (UILabel *)view;
         if (label.attributedText.length) {
             NSAttributedString *attr = SNTranslateAttr(label.attributedText);
@@ -159,29 +249,25 @@ static void SNRescan(void) {
         if ([seen containsObject:vc]) continue;
         [seen addObject:vc];
 
-        BOOL systemPage = NO;
-        for (Class cls = [vc class]; cls; cls = class_getSuperclass(cls)) {
-            if (SNClassIsSystemSettings(NSStringFromClass(cls))) { systemPage = YES; break; }
-        }
-        if (!systemPage) {
+        if (SNVCAllowed(vc)) {
             if (vc.title.length) vc.title = SNTranslate(vc.title);
             SNTranslateNavigationItem(vc.navigationItem);
 
             UINavigationBar *bar = vc.navigationController.navigationBar;
             if (bar) for (UINavigationItem *item in bar.items) SNTranslateNavigationItem(item);
 
-            SNWalkView(vc.view);
+            if (vc.isViewLoaded) SNWalkView(vc.view);
         }
 
-        for (UIViewController *child in vc.childViewControllers) [queue addObject:child];
+        for (UIViewController *child in vc.children) [queue addObject:child];
         if (vc.presentedViewController) [queue addObject:vc.presentedViewController];
         if ([vc isKindOfClass:[UINavigationController class]]) {
             UINavigationController *nav = (UINavigationController *)vc;
-            if (nav.visibleViewController) [queue addObject:nav.visibleViewController];
+            for (UIViewController *v in nav.viewControllers) [queue addObject:v];
         }
         if ([vc isKindOfClass:[UITabBarController class]]) {
             UITabBarController *tab = (UITabBarController *)vc;
-            if (tab.selectedViewController) [queue addObject:tab.selectedViewController];
+            for (UIViewController *v in tab.viewControllers) [queue addObject:v];
         }
     }
 }
@@ -200,7 +286,7 @@ static void SNRescanSoon(void) {
 
 static void (*sn_orig_UILabel_setText)(id, SEL, NSString *);
 static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
-    if (SNViewIsSystemSettings((UIView *)self)) {
+    if (!SNContextAllowed((UIView *)self)) {
         sn_orig_UILabel_setText(self, _cmd, text);
         return;
     }
@@ -211,6 +297,10 @@ static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
 
 static void (*sn_orig_UIButton_setTitle)(id, SEL, NSString *, UIControlState);
 static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlState state) {
+    if (!SNContextAllowed((UIView *)self)) {
+        sn_orig_UIButton_setTitle(self, _cmd, title, state);
+        return;
+    }
     sn_orig_UIButton_setTitle(self, _cmd, SNTranslate(title), state);
 }
 
@@ -218,11 +308,13 @@ static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlSt
 
 static id (*sn_orig_UIBarButtonItem_init)(id, SEL, NSString *, UIBarButtonItemStyle, id, SEL);
 static id sn_UIBarButtonItem_init(id self, SEL _cmd, NSString *title, UIBarButtonItemStyle style, id target, SEL action) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIBarButtonItem_init(self, _cmd, title, style, target, action);
     return sn_orig_UIBarButtonItem_init(self, _cmd, SNTranslate(title), style, target, action);
 }
 
 static void (*sn_orig_UIBarButtonItem_setTitle)(id, SEL, NSString *);
 static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIBarButtonItem_setTitle(self, _cmd, title);
     sn_orig_UIBarButtonItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
@@ -237,6 +329,7 @@ static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
 
 static id (*sn_orig_UITabBarItem_init)(id, SEL, NSString *, UIImage *, NSInteger);
 static id sn_UITabBarItem_init(id self, SEL _cmd, NSString *title, UIImage *image, NSInteger tag) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UITabBarItem_init(self, _cmd, title, image, tag);
     return sn_orig_UITabBarItem_init(self, _cmd, SNTranslate(title), image, tag);
 }
 
@@ -249,16 +342,19 @@ static void sn_UITabBarItem_setTitle(id self, SEL _cmd, NSString *title) {
 
 static id (*sn_orig_UIAlertController_alert)(id, SEL, NSString *, NSString *, UIAlertControllerStyle);
 static id sn_UIAlertController_alert(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
     return sn_orig_UIAlertController_alert(self, _cmd, SNTranslate(title), SNTranslate(message), style);
 }
 
 static void (*sn_orig_UIAlertController_setTitle)(id, SEL, NSString *);
 static void sn_UIAlertController_setTitle(id self, SEL _cmd, NSString *title) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertController_setTitle(self, _cmd, title);
     sn_orig_UIAlertController_setTitle(self, _cmd, SNTranslate(title));
 }
 
 static void (*sn_orig_UIAlertController_setMessage)(id, SEL, NSString *);
 static void sn_UIAlertController_setMessage(id self, SEL _cmd, NSString *message) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertController_setMessage(self, _cmd, message);
     sn_orig_UIAlertController_setMessage(self, _cmd, SNTranslate(message));
 }
 
@@ -266,11 +362,13 @@ static void sn_UIAlertController_setMessage(id self, SEL _cmd, NSString *message
 
 static id (*sn_orig_UIAlertAction_action)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_action(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertAction_action(self, _cmd, title, style, handler);
     return sn_orig_UIAlertAction_action(self, _cmd, SNTranslate(title), style, handler);
 }
 
 static id (*sn_orig_UIAlertAction_init)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertAction_init(self, _cmd, title, style, handler);
     return sn_orig_UIAlertAction_init(self, _cmd, SNTranslate(title), style, handler);
 }
 
@@ -278,6 +376,7 @@ static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActio
 
 static id (*sn_orig_UIContextualAction_action)(id, SEL, UIContextualActionStyle, NSString *, id);
 static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIContextualAction_action(self, _cmd, style, title, handler);
     return sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
 }
 
@@ -285,21 +384,25 @@ static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyl
 
 static id (*sn_orig_UIAction_action)(id, SEL, NSString *, id, id);
 static id sn_UIAction_action(id self, SEL _cmd, NSString *title, id identifier, id handler) {
+    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAction_action(self, _cmd, title, identifier, handler);
     return sn_orig_UIAction_action(self, _cmd, SNTranslate(title), identifier, handler);
 }
 
 static id (*sn_orig_UIAction_init)(id, SEL, NSString *, id, NSString *, NSUInteger, NSInteger, id);
 static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NSString *discoverabilityTitle,
                            NSUInteger attributes, NSInteger state, id handler) {
+    if (!SNVCAllowed(SNTopVisibleVC())) {
+        return sn_orig_UIAction_init(self, _cmd, title, identifier, discoverabilityTitle, attributes, state, handler);
+    }
     return sn_orig_UIAction_init(self, _cmd, SNTranslate(title), identifier, discoverabilityTitle, attributes, state, handler);
 }
 
-#pragma mark - UITableViewCell（清单类 cell 在 layout 后用配置渲染，这里再兜一遍）
+#pragma mark - UITableViewCell（cell 在 layout 后才渲染，这里按 cell 所属页面再兜一遍）
 
 static void (*sn_orig_UITableViewCell_layoutSubviews)(id, SEL);
 static void sn_UITableViewCell_layoutSubviews(id self, SEL _cmd) {
     sn_orig_UITableViewCell_layoutSubviews(self, _cmd);
-    if (SNViewIsSystemSettings((UIView *)self)) return;
+    if (!SNContextAllowed((UIView *)self)) return;
     UIView *content = [(UITableViewCell *)self contentView];
     if (content) SNWalkView(content);
 }
@@ -308,7 +411,7 @@ static void (*sn_orig_UITableView_willDisplayCell)(id, SEL, UITableViewCell *, N
 static void sn_UITableView_willDisplayCell(id self, SEL _cmd, UITableViewCell *cell, NSIndexPath *indexPath) {
     sn_orig_UITableView_willDisplayCell(self, _cmd, cell, indexPath);
     if (!cell) return;
-    if (SNViewIsSystemSettings((UIView *)cell)) return;
+    if (!SNContextAllowed((UIView *)cell)) return;
     SNWalkView(cell.contentView);
 }
 
@@ -316,13 +419,19 @@ static void sn_UITableView_willDisplayCell(id self, SEL _cmd, UITableViewCell *c
 
 static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
 static void sn_UIViewController_setTitle(id self, SEL _cmd, NSString *title) {
-    sn_orig_UIViewController_setTitle(self, _cmd, SNTranslate(title));
+    if (![self isKindOfClass:[UINavigationController class]] &&
+        ![self isKindOfClass:[UITabBarController class]] &&
+        SNVCAllowed((UIViewController *)self)) {
+        sn_orig_UIViewController_setTitle(self, _cmd, SNTranslate(title));
+        return;
+    }
+    sn_orig_UIViewController_setTitle(self, _cmd, title);
 }
 
 static void (*sn_orig_UIViewController_viewDidAppear)(id, SEL, BOOL);
 static void sn_UIViewController_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     sn_orig_UIViewController_viewDidAppear(self, _cmd, animated);
-    SNRescanSoon();
+    if (SNVCAllowed((UIViewController *)self)) SNRescanSoon();
 }
 
 #pragma mark - 安装
@@ -386,9 +495,8 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.3" forKey:@"version"];
+    [marker setObject:@"1.1.6" forKey:@"version"];
     [marker synchronize];
 
-    // 进程启动后先补扫几拍（覆盖启动即渲染 + Swift 异步回填）
     SNRescanSoon();
 }
