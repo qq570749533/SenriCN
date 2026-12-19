@@ -672,8 +672,8 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
         SNReplaceInstance(vc, @selector(viewDidAppear:), (IMP)sn_UIViewController_viewDidAppear, (IMP *)&sn_orig_UIViewController_viewDidAppear);
     }
 
-    // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
-    NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
+    // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
+    NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
     [marker setObject:@"1.2.0" forKey:@"version"];
     [marker synchronize];

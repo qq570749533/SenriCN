@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 
 VERSION=$(awk '/^Version:/{print $2}' control)
 ARCH=arm64e
-OUT="com.sini.senricn_${VERSION}_iphoneos-arm64e.deb"
+OUT="com.senrizh.cn_${VERSION}_iphoneos-arm64e.deb"
 
 rm -rf build
 mkdir -p build/root/Library/MobileSubstrate/DynamicLibraries build/root/DEBIAN
