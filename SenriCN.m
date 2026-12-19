@@ -462,12 +462,14 @@ static void sn_UIView_didMoveToWindow(id self, SEL _cmd) {
     sn_orig_UIView_didMoveToWindow(self, _cmd);
     UIView *view = (UIView *)self;
     if (!view.window) return;
-    NSString *cls = NSStringFromClass([view class]);
-    if (![cls containsString:@"ContextualAction"] && ![cls containsString:@"SwipeAction"] &&
-        ![cls containsString:@"SwipeButton"]) {
-        return;
-    }
+
+    // 任何新挂到窗口上的视图，只要所在页面属于 Senri，就当场翻一次（只翻一次，用关联对象打标）。
+    // 左滑动作按钮的类名各家实现不统一（_UIContextualActionStandardBackgroundView、
+    // UISwipeActionPullView 等），靠类名筛会漏，所以这里改成按页面判定。
+    static char kDoneKey;
+    if (objc_getAssociatedObject(view, &kDoneKey)) return;
     if (!SNContextAllowed(view)) return;
+    objc_setAssociatedObject(view, &kDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     SNWalkView(view);
 }
 
@@ -535,7 +537,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.8" forKey:@"version"];
+    [marker setObject:@"1.1.9" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();

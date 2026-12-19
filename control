@@ -1,6 +1,6 @@
 Package: com.sini.senricn
 Name: Senri 汉化
-Version: 1.1.8
+Version: 1.1.9
 Architecture: iphoneos-arm64e
 Description: Senri 设置界面简体中文汉化（运行时字符串替换）。覆盖通知记录、通知详情、过滤/阻止名单、选择程序、弹窗与右键菜单，含大小写兼容与 …/... 两种省略号写法。
 Maintainer: sini921
