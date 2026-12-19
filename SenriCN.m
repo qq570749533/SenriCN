@@ -20,12 +20,14 @@ static NSString *SNTranslate(NSString *text) {
     if (hit) return hit;
 
     // "sort by…" / "remove…" 两种省略号写法都认
+    NSString *alt = nil;
     if ([key hasSuffix:@"…"]) {
-        hit = map[[[key substringToIndex:key.length - 1] stringByAppendingString:@"..."] copy];
-        if (hit) return hit;
+        alt = [[key substringToIndex:key.length - 1] stringByAppendingString:@"..."];
+    } else if ([key hasSuffix:@"..."]) {
+        alt = [[key substringToIndex:key.length - 3] stringByAppendingString:@"…"];
     }
-    if ([key hasSuffix:@"..."]) {
-        hit = map[[[key substringToIndex:key.length - 3] stringByAppendingString:@"…"] copy];
+    if (alt) {
+        hit = map[alt];
         if (hit) return hit;
     }
     return text;
