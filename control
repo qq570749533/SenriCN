@@ -7,5 +7,5 @@ Maintainer: sini921
 Author: sini921
 Section: Tweaks
 Depends: mobilesubstrate, firmware (>= 14.0)
-Conflicts: com.sini.senricn
-Replaces: com.sini.senricn
+Conflicts: com.sini.senricn, com.dao.senri.cn
+Replaces: com.sini.senricn, com.dao.senri.cn
