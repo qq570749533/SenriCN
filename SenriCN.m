@@ -368,8 +368,10 @@ static void SNRescan(void) {
 }
 
 static void SNRescanSoon(void) {
-    static const double delays[] = {0.0, 0.08, 0.25, 0.60, 1.20, 2.50};
-    for (int i = 0; i < 6; i++) {
+    // 只跑立即 + 0.12s 两拍兜底（覆盖页面出现后才布局完的 cell）；
+    // 不再拉长尾多拍，避免中文延迟翻出、以及多遍全树复扫造成的主线程卡顿。
+    static const double delays[] = {0.0, 0.12};
+    for (int i = 0; i < 2; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             SNRescan();
@@ -515,7 +517,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.2.3" forKey:@"version"];
+    [marker setObject:@"1.3.1" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();

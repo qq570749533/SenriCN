@@ -8,22 +8,20 @@ Senri 是 Swift + Cephei 编译的，界面文案以字面量烤进 `SenriPrefer
 
 ## 打包方式
 
-`build.sh` 直接把 `reference/Senri_CN_original.dylib`（上游原版，53,024 B，逐字节一致）
-拷进 deb，**不编译、不重签**，保留原版签名与链式重定位。这样行为与上游完全一致：
-钩子内同步翻译、原版白名单定向，没有多拍延迟复扫，也没有额外的控制器链递归判定。
+`build.sh` 用 clang 编单切片 **arm64e** dylib（libobjc 原生 method_setImplementation，不链接
+CydiaSubstrate / Logos），再手搓 deb。不直接复用上游 53KB 原版二进制：那份是旧 arm64e ABI 产物，
+在本机 iOS 16.5 roothide 上需要额外装 Legacy arm64e Support 依赖才能加载，故改为源码重编。
 
 ```
-reference/Senri_CN_original.dylib  上游原版二进制（打包来源，勿改）
-SenriCN.plist                      Filter → Bundles → com.apple.Preferences
-control                            deb 元数据
-build.sh                           拷贝原版二进制 + dpkg-deb 打包
-.github/workflows/build.yml        CI：macos-latest，产物 artifact `SenriCN-deb`
+SenriCN.m            hook 与判定逻辑
+SenriCNStrings.h/.m  词表（改词只改这里）
+strings.tsv          词表源文件（对照 / 批量校对用）
+SenriCN.plist        Filter → Bundles → com.apple.Preferences
+control              deb 元数据
+build.sh             clang 编译 + dpkg-deb 打包
+.github/workflows/build.yml   CI：macos-latest，产物 artifact `SenriCN-deb`
+reference/           上游原版二进制存档（不参与打包，仅对照）
 ```
-
-## 目录里的源码文件（当前不参与编译）
-
-`SenriCN.m` / `SenriCNStrings.h/.m` / `strings.tsv` 是早期用源码重编时留下的版本，
-`build.sh` 现在不编译它们，仅作对照保留；改词以原版二进制内词表为准。
 
 ## 判定（上游原版行为）
 
@@ -37,6 +35,12 @@ ImageViewerController                    BulletinBoardController
 PersonalOnboardingController             UIButtonLabel
 ```
 
+## 性能 / 延迟口径
+
+- 钩子内同步翻译；复扫只跑立即 + 0.12s 两拍兜底，不拉长尾多拍，避免中文延迟翻出和多遍全树复扫卡顿。
+- 控制器链递归带访问集合打破 presented/presented 环，弹窗后不再死循环。
+- 判定结果按 VC 关联对象缓存，只存命中；`SNTranslate` 先做 ASCII 快筛 + NSCache。
+
 ## 编译 / 出包
 
 ```bash
@@ -49,6 +53,4 @@ CI 跑同一条命令，产物在 Actions 的 `SenriCN-deb` artifact 里。
 ## 已知约束
 
 - 只注入 `com.apple.Preferences`；SpringBoard 侧的横幅文案不在此包范围。
-- 原版二进制为 arm64 切片；arm64e 设备可原生运行。
-- 早期记录里「原版 cfstring 指针未重定位会 SIGBUS」的判断经复核不成立：原版 `__cfstring`
-  isa 指针同样是编码过的链式重定位指针，属链修复覆盖范围，与能正常加载的源码版一致。
+- 直接复用上游客制二进制会触发旧 ABI 依赖（Legacy arm64e Support），本包用源码重编规避。
