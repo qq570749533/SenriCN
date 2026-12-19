@@ -15,7 +15,7 @@ jobs:
         run: brew install ldid dpkg
 
       - name: Build deb
-        run: bash build.sh
+        run: bash build.sh upstream
 
       - name: Show load commands
         run: |

@@ -15,6 +15,12 @@ mkdir -p build/root/Library/MobileSubstrate/DynamicLibraries build/root/DEBIAN
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 echo "SDK: $SDK"
 
+MODE="${1:-source}"
+
+if [ "$MODE" = "upstream" ]; then
+  echo "== 使用上游原版二进制（行为与原包逐字节一致）"
+  cp reference/Senri_CN_original.dylib build/SenriCN.dylib
+else
 xcrun --sdk iphoneos clang \
   -dynamiclib -arch ${ARCH} -miphoneos-version-min=14.0 \
   -fobjc-arc -fblocks -O2 \
@@ -23,9 +29,12 @@ xcrun --sdk iphoneos clang \
   -install_name "@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/SenriCN.dylib" \
   -o build/SenriCN.dylib \
   SenriCN.m SenriCNStrings.m
-
 strip -x build/SenriCN.dylib || true
-ldid -S build/SenriCN.dylib
+fi
+
+if [ "$MODE" = "source" ]; then
+  ldid -S build/SenriCN.dylib
+fi
 chmod 755 build/SenriCN.dylib
 
 cp build/SenriCN.dylib SenriCN.plist build/root/Library/MobileSubstrate/DynamicLibraries/
