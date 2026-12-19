@@ -1,72 +1,105 @@
-# SenriCN —— Senri 简体中文汉化源码
+# SenriCN
 
-把 Senri（`com.sini.senri`，Antoine / sini921 源）的通知记录、过滤、设置界面汉化。
-**不是**改 bundle 的 `.strings`，而是运行时替换 UIKit 文本：Senri 的界面是 Swift + Cephei 编译的，
-原包 `Senri_CN.dylib` 用的就是这个思路，本工程是它的可维护源码版。
+Senri（`com.sini.senri`，iOS 通知记录插件）的简体中文汉化，注入 `com.apple.Preferences`。
+
+不是改 bundle 的 `.strings`——Senri 是 Swift + Cephei 编译的，界面文案以字面量烤进
+`SenriPreferencesHook.dylib`，没有 `zh-Hans.lproj` 可改。本工程把上游那套“运行时字符串替换”
+写成了可维护源码，且不依赖 CydiaSubstrate / Logos，只用 `libobjc` 的
+`method_setImplementation`，因此 rootless / roothide（`/var/jb`、`.jbroot`）下都能加载。
+
+## 为什么不用 Theos
+
+Theos + Logos 生成的 dylib 硬链接 `/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate`，
+roothide 上该路径不存在，包能装但**运行时根本不加载**（早期 1.0.x 全踩在这）。
+现在改用 clang 直编 + 原生 swizzle，依赖只剩 UIKit / Foundation / libobjc / libSystem。
 
 ## 目录
 
 ```
-SenriCN/
-├── Tweak.x                  # 全部 hook（UILabel / UIButton / 导航栏 / Alert / 右键菜单 / 视图树兜底）
-├── SenriCNStrings.m/.h      # 词表（英文 → 中文），改词只改这里
-├── strings.tsv              # 同上的对照表，方便批量校对
-├── control                  # deb 元数据
-├── Makefile                 # Theos（arm64e + arm64，安装后只重启 Preferences）
-├── layout/
-│   └── Library/MobileSubstrate/DynamicLibraries/SenriCN.plist   # Filter: com.apple.Preferences
-├── reference/
-│   └── Senri_CN_original.dylib   # 原包汉化 dylib，仅供 diff / 对照，不参与编译
-└── .github/workflows/build.yml   # CI 出包
+SenriCN.m            hook 与判定逻辑
+SenriCNStrings.h/.m  词表（36 对，改词只改这里）
+strings.tsv          词表源文件（对照 / 批量校对用）
+SenriCN.plist        Filter → Bundles → com.apple.Preferences
+control              deb 元数据
+build.sh             clang 编译 + dpkg-deb 打包
+.github/workflows/build.yml   CI：macos-latest，产物 artifact `SenriCN-deb`
 ```
 
-## 为什么不是改 .strings
+## 判定：只翻 Senri 自己的页面
 
-Senri 的可执行是 Swift 编译产物，界面文案以字面量形式烤进 `SenriPreferencesHook.dylib`
-（`Notification Details`、`Exclude selected apps`、`Applications can be removed by swiping.` 等），
-没有 `en.lproj` / `zh-Hans.lproj` 可改。原包的做法是在 `com.apple.Preferences` 进程里挂一个
-53 KB 的 dylib，把 `UILabel setText:` 这类入口拦下来换成中文——本工程就是把这套逻辑写回源码。
+上游 `Senri_CN.dylib` 的 `__cfstring` 前 10 条就是它的判定表，这里照抄
+（改用 `containsString:` 匹配，因为 Swift 运行时类名带模块前缀，
+形如 `SenriPreferencesHook.NotificationDetailListViewController`，全等比较永远不命中）：
 
-## 覆盖的字符串（36 条，见 strings.tsv）
+```
+NotificationRecordsViewController        NotificationDetailListViewController
+NotificationBlocklistViewController      RNotificationBlocklistViewController
+SNRNotificationBlocklistViewController   ApplicationSelectorViewController
+ImageViewerController                    BulletinBoardController
+PersonalOnboardingController             UIButtonLabel
+```
 
-通知 / 无标题 / 你有新消息 / 通知详细信息 / 标题 / 应用程序 / 日期 / 常规 / 内容 / 副标题 /
-通知记录 / 过滤 / 启用过滤 / 取消 / 程序过滤类型 / 添加程序 / 程序可以通过滑动删除。/
-排除选择的程序 / 仅允许选择的程序 / 排序 / 删除 / 删除所有 / 无通知 / 用户程序 / 系统程序 /
-选择程序 / 记录 / 确定要移除所有通知记录吗？ / 此操作将删除全部记录以及所有附件。/
-复制标题 / 复制副标题 / 复制正文 / 移除 / 应用 ID / 附件 / 全部删除
+三级判定，任一命中即翻译：
 
-另补了 3 条报错文案（图片显示失败 / 无法保存图片 / 日志写入成功）。
+1. `SNVCAllowed(vc)`：类名含 `Senri` 或命中上表；命中结果用关联对象缓存。
+   **只缓存命中、不缓存判否**——判否缓存会把还没建完的页面永久锁成英文。
+2. `SNVCChainAllowed(vc)`：沿 `presenting` / `presented` / `visibleViewController` /
+   `childViewControllers` 递归（深度 ≤ 12），覆盖弹窗与容器控制器。
+3. `SNContextAllowed(view)`：走视图的 `nextResponder` 链；链上没有控制器就反查所有窗口的
+   `rootViewController`；如果链上第一个控制器是 `PS*`（系统设置页族）直接拒绝。
+
+## Hook 清单
+
+| 入口 | 用途 |
+|---|---|
+| `UILabel setText:` | 正文、分组标题 |
+| `UIButton setTitle:forState:` | 按钮 |
+| `UIBarButtonItem initWithTitle:style:target:action:` | 导航栏按钮，**按 target 判定**，与页面时序无关 |
+| `UIBarButtonItem setTitle:` / `UINavigationItem setTitle:` | 标题回写 |
+| `UINavigationBar layoutSubviews` | 每次重排把 item 标题重清一遍，压掉英文回写 |
+| `UITabBarItem initWithTitle:image:tag:` / `setTitle:` | 标签栏 |
+| `UIAlertController` 类方法 + `setTitle:` / `setMessage:` | 弹窗 |
+| `UIAlertAction` 类方法 + `initWithTitle:style:handler:` | 弹窗按钮 |
+| `UIContextualAction` 类方法 + `initWithStyle:title:handler:` | 左滑菜单项 |
+| `UISwipeActionsConfiguration configurationWithActions:` | 组装时直接改 action 的 `_title` ivar |
+| `UITableViewCell layoutSubviews` / `UITableView willDisplayCell:` | cell 渲染后兜底 |
+| `UIView didMoveToWindow` | 新视图挂载即翻，只翻未打标的子树（父子不重复遍历） |
+| `UIViewController viewDidAppear:` | 整页 BFS 复扫，0 / 0.08 / 0.25 / 0.6 / 1.2 / 2.5 秒六拍 |
+
+## 性能
+
+- `SNTranslate` 先做 ASCII 快筛：含非 ASCII（中文、emoji）直接返回，不进哈希查找；
+  结果走 `NSCache`（countLimit 256），`setText:` 高频调用下不重复 transform。
+- 判定结果按 VC 关联对象缓存，只存命中。
+- 视图挂载翻译会给子树打标，父视图整棵翻过的部分子视图不再重复走。
+- 编译带 `-O2 -fvisibility=hidden`，产物 `strip -x`。
+
+## 词表策略
+
+36 对里 12 条是通用短词（`cancel`、`body`、`general`、`date`、`title`、`application`、
+`subtitle`、`filter`、`records`、`attachments`、`remove`、`delete all`），它们只在 Senri
+页面内翻译；任何“全局替换 / 长句免判定”的做法都会撞系统页（`Cancel`、`Body` 都实测误伤过）。
 
 ## 编译
 
 ```bash
-export THEOS=~/theos
-make clean package
-# 产物：packages/com.sini.senricn_1.0.0_iphoneos-arm64e.deb
+brew install ldid dpkg
+bash build.sh          # 产物 com.sini.senricn_<Version>_iphoneos-arm64e.deb
 ```
 
-本机没有 Theos/编译器，编译交给 CI（`.github/workflows/build.yml`，push 或手动触发，
-跑 `macos-latest` + `theos`，产物在 Actions artifacts）。也可以直接 `make` 到设备上跑。
+CI 跑同一条命令，产物在 Actions 的 `SenriCN-deb` artifact 里。
 
-## 隐根（roothide）注意
+## 已知约束
 
-原包里 `Senri.dylib.roothidepatch`、`SenriPreferencesHook.dylib.roothidepatch` 都是指向
-`/usr/lib/DynamicPatches/AutoPatches.dylib` 的软链，这是 roothide 的补丁触发标记。
-自己出包时如果目标是隐根，需要在打包后补：
-
-```
-ln -s /usr/lib/DynamicPatches/AutoPatches.dylib \
-  $PKG/Library/MobileSubstrate/DynamicLibraries/SenriCN.dylib.roothidepatch
-```
-
-或在 `layout/` 里预先放好同名软链（Theos 会原样带上）。本工程只做纯字符串替换、不碰私有符号，
-隐根下通常不需要打补丁也能加载。
+- 上游原版 `Senri_CN.dylib`（53,024 B）**不能直接复用**：它带 `LC_DYLD_CHAINED_FIXUPS`
+  且没有 `.roothidepatch` 软链，被 roothide 映射到 `TweakInject/` 后 `__DATA.__cfstring`
+  指针未重定位，进设置必崩（SIGBUS，`objc_msgSend(retain)` 里读到野 isa）。必须用本工程编译的产物。
+- 只注入 `com.apple.Preferences`；SpringBoard 侧的横幅文案不在此包范围。
 
 ## 新增词条
 
-1. 在 `SenriCNStrings.m` 的字典里加一行 `@"english lower case" : @"中文",`
+1. `SenriCNStrings.m` 字典里加一行 `@"english lower case" : @"中文",`
 2. 同步 `strings.tsv`
-3. 重新出包，`killall -9 Preferences` 或直接重开设置
+3. 重新出包，`killall -9 Preferences` 或重开设置
 
-查询用的是「去首尾空白 + 转小写」，所以大小写不用管；
-`sort by...` 与 `sort by…` 两种省略号都做了兼容。
+查询是「去首尾空白 + 转小写」，大小写不用管；`sort by...` 与 `sort by…` 两种省略号都兼容。

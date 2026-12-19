@@ -14,26 +14,51 @@
 
 #pragma mark - 词表
 
+// 词表全是 ASCII；先按“含非 ASCII 直接放过”快筛，中文/emoji 一律不进哈希查找
 static NSString *SNTranslate(NSString *text) {
-    if (![text isKindOfClass:[NSString class]] || text.length == 0) return text;
+    if (![text isKindOfClass:[NSString class]]) return text;
+    NSUInteger len = text.length;
+    if (len == 0 || len > 120) return text;          // 词表最长 57 字符
 
-    NSString *key = [[text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-    NSDictionary *map = SenriCNMap();
-    NSString *hit = map[key];
+    unichar buf[120];
+    [text getCharacters:buf range:NSMakeRange(0, len)];
+    for (NSUInteger i = 0; i < len; i++) {
+        if (buf[i] > 127) return text;                // 非 ASCII，必然不在表里
+    }
+
+    static NSCache<NSString *, NSString *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 256;
+    });
+
+    NSString *hit = [cache objectForKey:text];
     if (hit) return hit;
 
-    // "sort by…" / "remove…" 两种省略号写法都认
-    NSString *alt = nil;
-    if ([key hasSuffix:@"…"]) {
-        alt = [[key substringToIndex:key.length - 1] stringByAppendingString:@"..."];
-    } else if ([key hasSuffix:@"..."]) {
-        alt = [[key substringToIndex:key.length - 3] stringByAppendingString:@"…"];
+    NSString *key = text;
+    unichar first = buf[0], last = buf[len - 1];
+    if (first <= ' ' || last <= ' ') {                // 只有首尾有空白才 trim
+        key = [key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     }
-    if (alt) {
-        hit = map[alt];
-        if (hit) return hit;
+    key = key.lowercaseString;
+
+    NSDictionary *map = SenriCNMap();
+    NSString *out = map[key];
+
+    if (!out) {                                       // "sort by…" / "remove…" 两种省略号写法都认
+        NSString *alt = nil;
+        if ([key hasSuffix:@"…"]) {
+            alt = [[key substringToIndex:key.length - 1] stringByAppendingString:@"..."];
+        } else if ([key hasSuffix:@"..."]) {
+            alt = [[key substringToIndex:key.length - 3] stringByAppendingString:@"…"];
+        }
+        if (alt) out = map[alt];
     }
-    return text;
+    if (!out) out = text;
+
+    [cache setObject:out forKey:text];
+    return out;
 }
 
 static NSAttributedString *SNTranslateAttr(NSAttributedString *attr) {
@@ -73,22 +98,15 @@ static BOOL SNClassNameAllowed(NSString *name) {
 }
 
 static UIViewController *SNTopVisibleVC(void) {
-    UIWindow *key = nil;
+    UIWindow *key = nil, *fallback = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
             if (w.isKeyWindow) key = w;
+            if (!fallback || w.windowLevel > fallback.windowLevel) fallback = w;
         }
     }
-    if (!key) {
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (!key || w.windowLevel > key.windowLevel) key = w;
-            }
-        }
-    }
-    UIViewController *vc = key.rootViewController;
+    UIViewController *vc = (key ?: fallback).rootViewController;
     UIViewController *prev = nil;
     while (vc && vc != prev) {
         prev = vc;
@@ -555,24 +573,31 @@ static void sn_UIViewController_viewDidAppear(id self, SEL _cmd, BOOL animated) 
 
 #pragma mark - 左滑动作按钮（手指划开才建视图，挂到窗口的瞬间就翻）
 
+static char kSNViewTranslatedKey;
+
+// 只翻还没翻过的视图，翻过就打标：父视图挂载时整棵子树已翻，子视图挂载时不会重复走
+static void SNWalkUnmarked(UIView *view) {
+    if (!view) return;
+    if (objc_getAssociatedObject(view, &kSNViewTranslatedKey)) return;
+    objc_setAssociatedObject(view, &kSNViewTranslatedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SNTranslateLabelsIn(view);
+    for (UIView *sub in view.subviews) SNWalkUnmarked(sub);
+}
+
 static void (*sn_orig_UIView_didMoveToWindow)(id, SEL);
 static void sn_UIView_didMoveToWindow(id self, SEL _cmd) {
     sn_orig_UIView_didMoveToWindow(self, _cmd);
     UIView *view = (UIView *)self;
     if (!view.window) return;
+    if (objc_getAssociatedObject(view, &kSNViewTranslatedKey)) return;
 
-    // 任何新挂到窗口上的视图，只要所在页面属于 Senri，就当场翻一次（只翻一次，用关联对象打标）。
-    // 左滑动作按钮的类名各家实现不统一（_UIContextualActionStandardBackgroundView、
-    // UISwipeActionPullView 等），靠类名筛会漏，所以这里改成按页面判定。
-    static char kDoneKey;
-    if (objc_getAssociatedObject(view, &kDoneKey)) return;
-
+    // 左滑动作浮层的类名各家不同（ContextualAction / SwipeAction …），这类不按页面判定；
+    // 其余视图按所在控制器判定，命中 Senri 才翻。
     NSString *cls = NSStringFromClass([view class]);
-    BOOL swipeOverlay = [cls containsString:@"ContextualAction"] || [cls containsString:@"SwipeAction"] ||
-                        [cls containsString:@"SwipeButton"];
-    if (!swipeOverlay && !SNContextAllowed(view)) return;
-    objc_setAssociatedObject(view, &kDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    SNWalkView(view);
+    BOOL overlay = [cls containsString:@"ContextualAction"] || [cls containsString:@"SwipeAction"] ||
+                   [cls containsString:@"SwipeButton"];
+    if (!overlay && !SNContextAllowed(view)) return;
+    SNWalkUnmarked(view);
 }
 
 #pragma mark - 安装
@@ -650,7 +675,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.15" forKey:@"version"];
+    [marker setObject:@"1.2.0" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
