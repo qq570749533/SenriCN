@@ -170,6 +170,11 @@ static BOOL SNVCAllowed(UIViewController *vc) {
     return ok;
 }
 
+// 当前最上层页面是否属于 Senri；alert / action / bar button 等无自身控制器的钩子统一走这个守卫。
+static BOOL SNTopAllowed(void) {
+    return SNVCAllowed(SNTopVisibleVC());
+}
+
 // 沿控制器链判定；presented / presenting 互相指向，必须带访问集合打破 A↔B 环，
 // 否则弹窗出现后双向递归会在 presented/presented 间死循环，把主线程卡住。
 static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, NSMutableSet<UIViewController *> *seen);
@@ -415,7 +420,7 @@ static id sn_UIBarButtonItem_init(id self, SEL _cmd, NSString *title, UIBarButto
 
 static void (*sn_orig_UIBarButtonItem_setTitle)(id, SEL, NSString *);
 static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIBarButtonItem_setTitle(self, _cmd, title);
+    if (!SNTopAllowed()) return sn_orig_UIBarButtonItem_setTitle(self, _cmd, title);
     sn_orig_UIBarButtonItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
@@ -423,7 +428,7 @@ static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
 
 static void (*sn_orig_UINavigationItem_setTitle)(id, SEL, NSString *);
 static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UINavigationItem_setTitle(self, _cmd, title);
+    if (!SNTopAllowed()) return sn_orig_UINavigationItem_setTitle(self, _cmd, title);
     sn_orig_UINavigationItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
@@ -431,13 +436,13 @@ static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
 
 static id (*sn_orig_UIAlertController_alert)(id, SEL, NSString *, NSString *, UIAlertControllerStyle);
 static id sn_UIAlertController_alert(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
+    if (!SNTopAllowed()) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
     return sn_orig_UIAlertController_alert(self, _cmd, SNTranslate(title), SNTranslate(message), style);
 }
 
 static void (*sn_orig_UIAlertController_setMessage)(id, SEL, NSString *);
 static void sn_UIAlertController_setMessage(id self, SEL _cmd, NSString *message) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertController_setMessage(self, _cmd, message);
+    if (!SNTopAllowed()) return sn_orig_UIAlertController_setMessage(self, _cmd, message);
     sn_orig_UIAlertController_setMessage(self, _cmd, SNTranslate(message));
 }
 
@@ -445,13 +450,13 @@ static void sn_UIAlertController_setMessage(id self, SEL _cmd, NSString *message
 
 static id (*sn_orig_UIAlertAction_action)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_action(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertAction_action(self, _cmd, title, style, handler);
+    if (!SNTopAllowed()) return sn_orig_UIAlertAction_action(self, _cmd, title, style, handler);
     return sn_orig_UIAlertAction_action(self, _cmd, SNTranslate(title), style, handler);
 }
 
 static id (*sn_orig_UIAlertAction_init)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertAction_init(self, _cmd, title, style, handler);
+    if (!SNTopAllowed()) return sn_orig_UIAlertAction_init(self, _cmd, title, style, handler);
     return sn_orig_UIAlertAction_init(self, _cmd, SNTranslate(title), style, handler);
 }
 
@@ -468,14 +473,14 @@ static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyl
 
 static id (*sn_orig_UIAction_action)(id, SEL, NSString *, id, id);
 static id sn_UIAction_action(id self, SEL _cmd, NSString *title, id identifier, id handler) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAction_action(self, _cmd, title, identifier, handler);
+    if (!SNTopAllowed()) return sn_orig_UIAction_action(self, _cmd, title, identifier, handler);
     return sn_orig_UIAction_action(self, _cmd, SNTranslate(title), identifier, handler);
 }
 
 static id (*sn_orig_UIAction_init)(id, SEL, NSString *, id, NSString *, NSUInteger, NSInteger, id);
 static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NSString *discoverabilityTitle,
                            NSUInteger attributes, NSInteger state, id handler) {
-    if (!SNVCAllowed(SNTopVisibleVC())) {
+    if (!SNTopAllowed()) {
         return sn_orig_UIAction_init(self, _cmd, title, identifier, discoverabilityTitle, attributes, state, handler);
     }
     return sn_orig_UIAction_init(self, _cmd, SNTranslate(title), identifier, discoverabilityTitle, attributes, state, handler);
@@ -485,16 +490,13 @@ static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NS
 
 static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
 static void sn_UIViewController_setTitle(id self, SEL _cmd, NSString *title) {
-    if ([self isKindOfClass:[UINavigationController class]] ||
-        [self isKindOfClass:[UITabBarController class]]) {
-        sn_orig_UIViewController_setTitle(self, _cmd, title);
-        return;
+    NSString *out = title;
+    if (![self isKindOfClass:[UINavigationController class]] &&
+        ![self isKindOfClass:[UITabBarController class]] &&
+        SNVCAllowed((UIViewController *)self)) {
+        out = SNTranslate(title);
     }
-    if (SNVCAllowed((UIViewController *)self)) {
-        sn_orig_UIViewController_setTitle(self, _cmd, SNTranslate(title));
-        return;
-    }
-    sn_orig_UIViewController_setTitle(self, _cmd, title);
+    sn_orig_UIViewController_setTitle(self, _cmd, out);
 }
 
 static void (*sn_orig_UIViewController_viewDidAppear)(id, SEL, BOOL);
@@ -551,7 +553,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.3.2" forKey:@"version"];
+    [marker setObject:@"1.3.3" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();

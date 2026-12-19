@@ -37,10 +37,9 @@ NSDictionary<NSString *, NSString *> *SenriCNMap(void) {
             @"system applications"              : @"系统程序",
 
             // —— 排序 / 删除 ——
+            // 省略号的 … / ... 两种写法由 SNTranslate 归一化互转，这里只保留 ... 键。
             @"sort by..."                       : @"排序",
-            @"sort by…"                         : @"排序",
             @"remove..."                        : @"删除",
-            @"remove…"                          : @"删除",
             @"remove"                           : @"移除",
             @"remove all"                       : @"删除所有",
             @"delete all"                       : @"全部删除",
