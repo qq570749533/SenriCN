@@ -50,20 +50,18 @@ PersonalOnboardingController             UIButtonLabel
 
 ## Hook 清单
 
+钩子与上游 `Senri_CN.dylib` 构造函数逐块对齐（反汇编确认），不挂任何 cell / 视图挂载 / 导航栏布局等宽钩子，避免连累其它插件设置页：
+
 | 入口 | 用途 |
 |---|---|
 | `UILabel setText:` | 正文、分组标题 |
 | `UIButton setTitle:forState:` | 按钮 |
-| `UIBarButtonItem initWithTitle:style:target:action:` | 导航栏按钮，**按 target 判定**，与页面时序无关 |
-| `UIBarButtonItem setTitle:` / `UINavigationItem setTitle:` | 标题回写 |
-| `UINavigationBar layoutSubviews` | 每次重排把 item 标题重清一遍，压掉英文回写 |
-| `UITabBarItem initWithTitle:image:tag:` / `setTitle:` | 标签栏 |
-| `UIAlertController` 类方法 + `setTitle:` / `setMessage:` | 弹窗 |
-| `UIAlertAction` 类方法 + `initWithTitle:style:handler:` | 弹窗按钮 |
-| `UIContextualAction` 类方法 + `initWithStyle:title:handler:` | 左滑菜单项 |
-| `UISwipeActionsConfiguration configurationWithActions:` | 组装时直接改 action 的 `_title` ivar |
-| `UITableViewCell layoutSubviews` / `UITableView willDisplayCell:` | cell 渲染后兜底 |
-| `UIView didMoveToWindow` | 新视图挂载即翻，只翻未打标的子树（父子不重复遍历） |
+| `UIBarButtonItem setTitle:` | 导航栏按钮标题 |
+| `UINavigationItem setTitle:` | 标题回写 |
+| `UIAlertController alertControllerWithTitle:message:preferredStyle:` / `setMessage:` | 弹窗 |
+| `UIAlertAction actionWithTitle:style:handler:` / `initWithTitle:style:handler:` | 弹窗按钮 |
+| `UIContextualAction contextualActionWithStyle:title:handler:` | 左滑菜单项 |
+| `UIAction actionWithTitle:identifier:handler:` / `initWithTitle:identifier:discoverabilityTitle:attributes:state:handler:` | 菜单动作 |
 | `UIViewController viewDidAppear:` | 整页 BFS 复扫，0 / 0.08 / 0.25 / 0.6 / 1.2 / 2.5 秒六拍 |
 
 ## 性能

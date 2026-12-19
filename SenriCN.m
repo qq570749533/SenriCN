@@ -1,13 +1,21 @@
 // SenriCN —— Senri 简体中文汉化（运行时字符串替换）
 // 目标进程：com.apple.Preferences
 //
-// 判定方式与上游 Senri_CN.dylib 一致：只翻译“属于 Senri 自己控制器”的文字。
-// 上游把 9 个控制器类名 + UIButtonLabel 存在 __cfstring 里做比对，这里用同样的名单，
-// 但改用 containsString: 匹配（Swift 运行时类名带模块前缀，
-// 形如 SenriPreferencesHook.NotificationDetailListViewController，全等比较永远不命中）。
-//
+// 钩子清单与上游 Senri_CN.dylib 构造函数逐块对齐（反汇编确认）：
+//   UILabel setText:
+//   UIButton setTitle:forState:
+//   UIBarButtonItem setTitle:
+//   UINavigationItem setTitle:
+//   UIAlertController alertControllerWithTitle:message:preferredStyle:
+//   UIAlertController setMessage:
+//   UIAlertAction actionWithTitle:style:handler:
+//   UIAlertAction initWithTitle:style:handler:
+//   UIContextualAction contextualActionWithStyle:title:handler:
+//   UIAction actionWithTitle:identifier:handler:
+//   UIAction initWithTitle:identifier:discoverabilityTitle:attributes:state:handler:
+//   UIViewController viewDidAppear:
 // 不依赖 CydiaSubstrate / Logos，只用 libobjc 的 method_setImplementation，
-// 因此 rootless / roothide（/var/jb、.jbroot）下都不会因 substrate 路径不匹配而加载失败。
+// rootless / roothide（/var/jb、.jbroot）下都能加载。
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import "SenriCNStrings.h"
@@ -160,8 +168,6 @@ static BOOL SNVCAllowed(UIViewController *vc) {
     return ok;
 }
 
-// 视图所属页面是否属于 Senri：沿 nextResponder 找到第一个非容器控制器即为结论；
-// 完全不在视图层级里（cell 配置阶段）时，退回“当前最上层页面”。
 static BOOL SNVCChainAllowed(UIViewController *vc, int depth) {
     if (!vc || depth > 12) return NO;
     if (SNVCAllowed(vc)) return YES;
@@ -196,9 +202,7 @@ static BOOL SNVCIsSystemSettings(UIViewController *vc) {
     return NO;
 }
 
-// 第三方 tweak 自己的设置控制器：既不是 Senri 页面，也不属于系统设置族（PS* / 系统列表控制器）。
-// 例如 MemTrim 的 MTPreferencesController / MTContactController。这类页面一律不翻译、不遍历，
-// 避免汉化包误改动别的插件设置页，也避免在别的插件页面上做全窗口递归扫描。
+// 第三方 tweak 自己的设置控制器：既不是 Senri 页面，也不属于系统设置族。这类页面一律不翻译、不遍历。
 static BOOL SNVCIsThirdPartyTweak(UIViewController *vc) {
     if (!vc) return NO;
     if (SNVCAllowed(vc)) return NO;
@@ -232,8 +236,7 @@ static BOOL SNContextAllowed(UIView *view) {
         responder = [responder nextResponder];
     }
     // 链上能定位到控制器时：系统页拒绝；第三方 tweak 控制器（非 Senri）直接拒绝，
-    // 不再反查全窗口 / 最上层页面。那条回退只在链上根本没有控制器（cell 配置阶段、
-    // 浮层挂独立窗口）时才需要，避免在别的插件页面上做全窗口递归扫描。
+    // 不再反查全窗口 / 最上层页面。那条回退只在链上根本没有控制器时才需要。
     if (firstVC) {
         if (SNVCIsSystemSettings(firstVC)) return NO;
         if (SNVCIsThirdPartyTweak(firstVC)) return NO;
@@ -364,28 +367,12 @@ static void SNRescanSoon(void) {
     }
 }
 
-// 左滑动作的浮层视图（类名各家不一），它们的 responder 链不可靠且视图会被复用，
-// 所以对这类视图不做页面判定：它们只可能出现在当前页面的左滑菜单里。
-static BOOL SNIsSwipeOverlay(UIView *view) {
-    UIView *v = view;
-    int guard = 0;
-    while (v && guard++ < 8) {
-        NSString *n = NSStringFromClass([v class]);
-        if ([n containsString:@"ContextualAction"] || [n containsString:@"SwipeAction"] ||
-            [n containsString:@"SwipeButton"] || [n containsString:@"SwipeActionsPullView"]) {
-            return YES;
-        }
-        v = v.superview;
-    }
-    return NO;
-}
-
 #pragma mark - UILabel setText:
 
 static void (*sn_orig_UILabel_setText)(id, SEL, NSString *);
 static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
     NSString *out = text;
-    if (SNIsSwipeOverlay((UIView *)self) || SNContextAllowed((UIView *)self)) out = SNTranslate(text);
+    if (SNContextAllowed((UIView *)self)) out = SNTranslate(text);
     sn_orig_UILabel_setText(self, _cmd, out);
 }
 
@@ -394,23 +381,11 @@ static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
 static void (*sn_orig_UIButton_setTitle)(id, SEL, NSString *, UIControlState);
 static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlState state) {
     NSString *out = title;
-    if (SNIsSwipeOverlay((UIView *)self) || SNContextAllowed((UIView *)self)) out = SNTranslate(title);
+    if (SNContextAllowed((UIView *)self)) out = SNTranslate(title);
     sn_orig_UIButton_setTitle(self, _cmd, out, state);
 }
 
-#pragma mark - UIBarButtonItem
-
-static id (*sn_orig_UIBarButtonItem_init)(id, SEL, NSString *, UIBarButtonItemStyle, id, SEL);
-static id sn_UIBarButtonItem_init(id self, SEL _cmd, NSString *title, UIBarButtonItemStyle style, id target, SEL action) {
-    // target 通常就是创建它的控制器；这里直接按 target 判定，不依赖窗口/当前页面，避免时序问题
-    BOOL allow = NO;
-    if ([target isKindOfClass:[UIViewController class]]) {
-        allow = SNVCChainAllowed((UIViewController *)target, 0);
-    } else {
-        allow = SNVCChainAllowed(SNTopVisibleVC(), 0);
-    }
-    return sn_orig_UIBarButtonItem_init(self, _cmd, allow ? SNTranslate(title) : title, style, target, action);
-}
+#pragma mark - UIBarButtonItem setTitle:
 
 static void (*sn_orig_UIBarButtonItem_setTitle)(id, SEL, NSString *);
 static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
@@ -418,26 +393,12 @@ static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
     sn_orig_UIBarButtonItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
-#pragma mark - UINavigationItem
+#pragma mark - UINavigationItem setTitle:
 
 static void (*sn_orig_UINavigationItem_setTitle)(id, SEL, NSString *);
 static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
     if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UINavigationItem_setTitle(self, _cmd, title);
     sn_orig_UINavigationItem_setTitle(self, _cmd, SNTranslate(title));
-}
-
-#pragma mark - UITabBarItem
-
-static id (*sn_orig_UITabBarItem_init)(id, SEL, NSString *, UIImage *, NSInteger);
-static id sn_UITabBarItem_init(id self, SEL _cmd, NSString *title, UIImage *image, NSInteger tag) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UITabBarItem_init(self, _cmd, title, image, tag);
-    return sn_orig_UITabBarItem_init(self, _cmd, SNTranslate(title), image, tag);
-}
-
-static void (*sn_orig_UITabBarItem_setTitle)(id, SEL, NSString *);
-static void sn_UITabBarItem_setTitle(id self, SEL _cmd, NSString *title) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UITabBarItem_setTitle(self, _cmd, title);
-    sn_orig_UITabBarItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
 #pragma mark - UIAlertController
@@ -446,12 +407,6 @@ static id (*sn_orig_UIAlertController_alert)(id, SEL, NSString *, NSString *, UI
 static id sn_UIAlertController_alert(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
     if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
     return sn_orig_UIAlertController_alert(self, _cmd, SNTranslate(title), SNTranslate(message), style);
-}
-
-static void (*sn_orig_UIAlertController_setTitle)(id, SEL, NSString *);
-static void sn_UIAlertController_setTitle(id self, SEL _cmd, NSString *title) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIAlertController_setTitle(self, _cmd, title);
-    sn_orig_UIAlertController_setTitle(self, _cmd, SNTranslate(title));
 }
 
 static void (*sn_orig_UIAlertController_setMessage)(id, SEL, NSString *);
@@ -474,53 +429,13 @@ static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActio
     return sn_orig_UIAlertAction_init(self, _cmd, SNTranslate(title), style, handler);
 }
 
-static void SNForceActionTitle(id action);
-
 #pragma mark - UIContextualAction
 
 static id (*sn_orig_UIContextualAction_action)(id, SEL, UIContextualActionStyle, NSString *, id);
 static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
-    // 左滑动作的浮层挂在独立窗口上，responder 链不可靠；但 action 只可能出现在当前页面的
-    // 左滑菜单里，所以这里不做页面判定，直接翻（词表里只有 36 条，不匹配就原样返回）。
-    id action = sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
-    SNForceActionTitle(action);
-    return action;
-}
-
-static id (*sn_orig_UIContextualAction_init)(id, SEL, UIContextualActionStyle, NSString *, id);
-static id sn_UIContextualAction_init(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
-    id action = sn_orig_UIContextualAction_init(self, _cmd, style, SNTranslate(title), handler);
-    SNForceActionTitle(action);
-    return action;
-}
-
-#pragma mark - 直接改 UIContextualAction 的标题（视图层追不上，只能改源头）
-
-// UIContextualAction.title 是 readonly，但它内部存在 _title 实例变量里；
-// 视图复用时系统直接读这个值渲染，所以必须把它本身换掉，而不是去改 label。
-static void SNForceActionTitle(id action) {
-    if (!action) return;
-    NSString *title = nil;
-    @try { title = [action valueForKey:@"title"]; } @catch (__unused NSException *e) { return; }
-    if (![title isKindOfClass:[NSString class]] || title.length == 0) return;
-    NSString *cn = SNTranslate(title);
-    if (cn == title || [cn isEqualToString:title]) return;
-
-    Ivar iv = NULL;
-    for (Class cls = [action class]; cls && !iv; cls = class_getSuperclass(cls)) {
-        iv = class_getInstanceVariable(cls, "_title");
-    }
-    if (iv) {
-        @try { object_setIvar(action, iv, cn); } @catch (__unused NSException *e) {}
-        return;
-    }
-    @try { [action setValue:cn forKey:@"title"]; } @catch (__unused NSException *e) {}
-}
-
-static id (*sn_orig_UISwipeActionsConfiguration_config)(id, SEL, NSArray<UIContextualAction *> *);
-static id sn_UISwipeActionsConfiguration_config(id self, SEL _cmd, NSArray<UIContextualAction *> *actions) {
-    for (id a in actions) SNForceActionTitle(a);
-    return sn_orig_UISwipeActionsConfiguration_config(self, _cmd, actions);
+    // 左滑动作的浮层挂在独立窗口上，responder 链不可靠；action 只可能出现在当前页面的左滑菜单里，
+    // 这里不做页面判定，直接翻（词表里只有 36 条，不匹配就原样返回）。
+    return sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
 }
 
 #pragma mark - UIAction
@@ -540,83 +455,12 @@ static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NS
     return sn_orig_UIAction_init(self, _cmd, SNTranslate(title), identifier, discoverabilityTitle, attributes, state, handler);
 }
 
-#pragma mark - UITableViewCell（cell 在 layout 后才渲染，这里按 cell 所属页面再兜一遍）
-
-static void (*sn_orig_UITableViewCell_layoutSubviews)(id, SEL);
-static void sn_UITableViewCell_layoutSubviews(id self, SEL _cmd) {
-    sn_orig_UITableViewCell_layoutSubviews(self, _cmd);
-    if (!SNContextAllowed((UIView *)self)) return;
-    UIView *content = [(UITableViewCell *)self contentView];
-    if (content) SNWalkView(content);
-}
-
-static void (*sn_orig_UITableView_willDisplayCell)(id, SEL, UITableViewCell *, NSIndexPath *);
-static void sn_UITableView_willDisplayCell(id self, SEL _cmd, UITableViewCell *cell, NSIndexPath *indexPath) {
-    sn_orig_UITableView_willDisplayCell(self, _cmd, cell, indexPath);
-    if (!cell) return;
-    if (!SNContextAllowed((UIView *)cell)) return;
-    SNWalkView(cell.contentView);
-}
-
-#pragma mark - UINavigationBar（每次布局都把 item 标题重清一遍，压掉英文回写）
-
-static void (*sn_orig_UINavigationBar_layoutSubviews)(id, SEL);
-static void sn_UINavigationBar_layoutSubviews(id self, SEL _cmd) {
-    sn_orig_UINavigationBar_layoutSubviews(self, _cmd);
-    UINavigationBar *bar = (UINavigationBar *)self;
-    if (!SNVCChainAllowed(SNTopVisibleVC(), 0)) return;
-    for (UINavigationItem *item in bar.items) {
-        if (item.title.length) item.title = SNTranslate(item.title);
-        SNTranslateNavigationItem(item);
-    }
-}
-
 #pragma mark - UIViewController
-
-static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
-static void sn_UIViewController_setTitle(id self, SEL _cmd, NSString *title) {
-    if (![self isKindOfClass:[UINavigationController class]] &&
-        ![self isKindOfClass:[UITabBarController class]] &&
-        SNVCAllowed((UIViewController *)self)) {
-        sn_orig_UIViewController_setTitle(self, _cmd, SNTranslate(title));
-        return;
-    }
-    sn_orig_UIViewController_setTitle(self, _cmd, title);
-}
 
 static void (*sn_orig_UIViewController_viewDidAppear)(id, SEL, BOOL);
 static void sn_UIViewController_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     sn_orig_UIViewController_viewDidAppear(self, _cmd, animated);
     if (SNVCAllowed((UIViewController *)self)) SNRescanSoon();
-}
-
-#pragma mark - 左滑动作按钮（手指划开才建视图，挂到窗口的瞬间就翻）
-
-static char kSNViewTranslatedKey;
-
-// 只翻还没翻过的视图，翻过就打标：父视图挂载时整棵子树已翻，子视图挂载时不会重复走
-static void SNWalkUnmarked(UIView *view) {
-    if (!view) return;
-    if (objc_getAssociatedObject(view, &kSNViewTranslatedKey)) return;
-    objc_setAssociatedObject(view, &kSNViewTranslatedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    SNTranslateLabelsIn(view);
-    for (UIView *sub in view.subviews) SNWalkUnmarked(sub);
-}
-
-static void (*sn_orig_UIView_didMoveToWindow)(id, SEL);
-static void sn_UIView_didMoveToWindow(id self, SEL _cmd) {
-    sn_orig_UIView_didMoveToWindow(self, _cmd);
-    UIView *view = (UIView *)self;
-    if (!view.window) return;
-    if (objc_getAssociatedObject(view, &kSNViewTranslatedKey)) return;
-
-    // 左滑动作浮层的类名各家不同（ContextualAction / SwipeAction …），这类不按页面判定；
-    // 其余视图按所在控制器判定，命中 Senri 才翻。
-    NSString *cls = NSStringFromClass([view class]);
-    BOOL overlay = [cls containsString:@"ContextualAction"] || [cls containsString:@"SwipeAction"] ||
-                   [cls containsString:@"SwipeButton"];
-    if (!overlay && !SNContextAllowed(view)) return;
-    SNWalkUnmarked(view);
 }
 
 #pragma mark - 安装
@@ -629,24 +473,14 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     if (button) SNReplaceInstance(button, @selector(setTitle:forState:), (IMP)sn_UIButton_setTitle, (IMP *)&sn_orig_UIButton_setTitle);
 
     Class barItem = objc_getClass("UIBarButtonItem");
-    if (barItem) {
-        SNReplaceInstance(barItem, @selector(initWithTitle:style:target:action:), (IMP)sn_UIBarButtonItem_init, (IMP *)&sn_orig_UIBarButtonItem_init);
-        SNReplaceInstance(barItem, @selector(setTitle:), (IMP)sn_UIBarButtonItem_setTitle, (IMP *)&sn_orig_UIBarButtonItem_setTitle);
-    }
+    if (barItem) SNReplaceInstance(barItem, @selector(setTitle:), (IMP)sn_UIBarButtonItem_setTitle, (IMP *)&sn_orig_UIBarButtonItem_setTitle);
 
     Class navItem = objc_getClass("UINavigationItem");
     if (navItem) SNReplaceInstance(navItem, @selector(setTitle:), (IMP)sn_UINavigationItem_setTitle, (IMP *)&sn_orig_UINavigationItem_setTitle);
 
-    Class tabItem = objc_getClass("UITabBarItem");
-    if (tabItem) {
-        SNReplaceInstance(tabItem, @selector(initWithTitle:image:tag:), (IMP)sn_UITabBarItem_init, (IMP *)&sn_orig_UITabBarItem_init);
-        SNReplaceInstance(tabItem, @selector(setTitle:), (IMP)sn_UITabBarItem_setTitle, (IMP *)&sn_orig_UITabBarItem_setTitle);
-    }
-
     Class alert = objc_getClass("UIAlertController");
     if (alert) {
         SNReplaceClass(alert, @selector(alertControllerWithTitle:message:preferredStyle:), (IMP)sn_UIAlertController_alert, (IMP *)&sn_orig_UIAlertController_alert);
-        SNReplaceInstance(alert, @selector(setTitle:), (IMP)sn_UIAlertController_setTitle, (IMP *)&sn_orig_UIAlertController_setTitle);
         SNReplaceInstance(alert, @selector(setMessage:), (IMP)sn_UIAlertController_setMessage, (IMP *)&sn_orig_UIAlertController_setMessage);
     }
 
@@ -657,15 +491,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     }
 
     Class contextual = objc_getClass("UIContextualAction");
-    Class swipeConfig = objc_getClass("UISwipeActionsConfiguration");
-    if (swipeConfig) {
-        SNReplaceClass(swipeConfig, @selector(configurationWithActions:), (IMP)sn_UISwipeActionsConfiguration_config, (IMP *)&sn_orig_UISwipeActionsConfiguration_config);
-    }
-
-    if (contextual) {
-        SNReplaceClass(contextual, @selector(contextualActionWithStyle:title:handler:), (IMP)sn_UIContextualAction_action, (IMP *)&sn_orig_UIContextualAction_action);
-        SNReplaceInstance(contextual, @selector(initWithStyle:title:handler:), (IMP)sn_UIContextualAction_init, (IMP *)&sn_orig_UIContextualAction_init);
-    }
+    if (contextual) SNReplaceClass(contextual, @selector(contextualActionWithStyle:title:handler:), (IMP)sn_UIContextualAction_action, (IMP *)&sn_orig_UIContextualAction_action);
 
     Class actionCls = objc_getClass("UIAction");
     if (actionCls) {
@@ -673,28 +499,13 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
         SNReplaceInstance(actionCls, @selector(initWithTitle:identifier:discoverabilityTitle:attributes:state:handler:), (IMP)sn_UIAction_init, (IMP *)&sn_orig_UIAction_init);
     }
 
-    Class cell = objc_getClass("UITableViewCell");
-    if (cell) SNReplaceInstance(cell, @selector(layoutSubviews), (IMP)sn_UITableViewCell_layoutSubviews, (IMP *)&sn_orig_UITableViewCell_layoutSubviews);
-
-    Class table = objc_getClass("UITableView");
-    if (table) SNReplaceInstance(table, @selector(willDisplayCell:forRowAtIndexPath:), (IMP)sn_UITableView_willDisplayCell, (IMP *)&sn_orig_UITableView_willDisplayCell);
-
-    Class uiView = objc_getClass("UIView");
-    if (uiView) SNReplaceInstance(uiView, @selector(didMoveToWindow), (IMP)sn_UIView_didMoveToWindow, (IMP *)&sn_orig_UIView_didMoveToWindow);
-
-    Class navBar = objc_getClass("UINavigationBar");
-    if (navBar) SNReplaceInstance(navBar, @selector(layoutSubviews), (IMP)sn_UINavigationBar_layoutSubviews, (IMP *)&sn_orig_UINavigationBar_layoutSubviews);
-
     Class vc = objc_getClass("UIViewController");
-    if (vc) {
-        SNReplaceInstance(vc, @selector(setTitle:), (IMP)sn_UIViewController_setTitle, (IMP *)&sn_orig_UIViewController_setTitle);
-        SNReplaceInstance(vc, @selector(viewDidAppear:), (IMP)sn_UIViewController_viewDidAppear, (IMP *)&sn_orig_UIViewController_viewDidAppear);
-    }
+    if (vc) SNReplaceInstance(vc, @selector(viewDidAppear:), (IMP)sn_UIViewController_viewDidAppear, (IMP *)&sn_orig_UIViewController_viewDidAppear);
 
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.2.1" forKey:@"version"];
+    [marker setObject:@"1.2.2" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
