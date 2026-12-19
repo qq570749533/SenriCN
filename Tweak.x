@@ -54,7 +54,10 @@ static void SNTranslateViewController(UIViewController *vc) {
 
     SNTranslateView(vc.view);
 
-    for (UIViewController *child in vc.children) SNTranslateViewController(child);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIViewController *child in vc.childViewControllers) SNTranslateViewController(child);
+#pragma clang diagnostic pop
     SNTranslateViewController(vc.presentedViewController);
 }
 
