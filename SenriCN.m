@@ -166,18 +166,44 @@ static BOOL SNVCChainAllowed(UIViewController *vc, int depth) {
     return NO;
 }
 
+static BOOL SNVCIsSystemSettings(UIViewController *vc) {
+    for (Class cls = [vc class]; cls; cls = class_getSuperclass(cls)) {
+        NSString *n = NSStringFromClass(cls);
+        if ([n hasPrefix:@"PS"] || [n containsString:@"PreferencesListController"] ||
+            [n containsString:@"SettingsListController"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// 任意窗口的最上层页面里是否有 Senri（左滑动作的浮层可能挂在一个没有 rootViewController 的独立窗口上，
+// responder 链断掉，只能反查全窗口）
+static BOOL SNAnyWindowHasSenri(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            UIViewController *root = w.rootViewController;
+            if (root && SNVCChainAllowed(root, 0)) return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL SNContextAllowed(UIView *view) {
     UIResponder *responder = view;
     int guard = 0;
-    BOOL sawVC = NO;
+    UIViewController *firstVC = nil;
     while (responder && guard++ < 64) {
         if ([responder isKindOfClass:[UIViewController class]]) {
-            sawVC = YES;
+            if (!firstVC) firstVC = (UIViewController *)responder;
             if (SNVCChainAllowed((UIViewController *)responder, 0)) return YES;
         }
         responder = [responder nextResponder];
     }
-    if (sawVC) return NO;
+    // 链上没有控制器，或链上的控制器不属于 Senri：只要不是系统设置页，就再反查所有窗口
+    if (firstVC && SNVCIsSystemSettings(firstVC)) return NO;
+    if (SNAnyWindowHasSenri()) return YES;
     return SNVCChainAllowed(SNTopVisibleVC(), 0);
 }
 
@@ -468,7 +494,11 @@ static void sn_UIView_didMoveToWindow(id self, SEL _cmd) {
     // UISwipeActionPullView 等），靠类名筛会漏，所以这里改成按页面判定。
     static char kDoneKey;
     if (objc_getAssociatedObject(view, &kDoneKey)) return;
-    if (!SNContextAllowed(view)) return;
+
+    NSString *cls = NSStringFromClass([view class]);
+    BOOL swipeOverlay = [cls containsString:@"ContextualAction"] || [cls containsString:@"SwipeAction"] ||
+                        [cls containsString:@"SwipeButton"];
+    if (!swipeOverlay && !SNContextAllowed(view)) return;
     objc_setAssociatedObject(view, &kDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     SNWalkView(view);
 }
@@ -537,7 +567,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.9" forKey:@"version"];
+    [marker setObject:@"1.1.10" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
