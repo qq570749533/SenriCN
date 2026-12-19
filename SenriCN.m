@@ -168,24 +168,34 @@ static BOOL SNVCAllowed(UIViewController *vc) {
     return ok;
 }
 
+// 沿控制器链判定；presented / presenting 互相指向，必须带访问集合打破 A↔B 环，
+// 否则弹窗出现后双向递归会在 presented/presented 间死循环，把主线程卡住。
+static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, NSMutableSet<UIViewController *> *seen);
+
 static BOOL SNVCChainAllowed(UIViewController *vc, int depth) {
+    return SNVCChainAllowedSeen(vc, depth, [NSMutableSet set]);
+}
+
+static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, NSMutableSet<UIViewController *> *seen) {
     if (!vc || depth > 12) return NO;
+    if ([seen containsObject:vc]) return NO;
+    [seen addObject:vc];
     if (SNVCAllowed(vc)) return YES;
-    if (SNVCChainAllowed(vc.presentingViewController, depth + 1)) return YES;
-    if (SNVCChainAllowed(vc.presentedViewController, depth + 1)) return YES;
+    if (SNVCChainAllowedSeen(vc.presentingViewController, depth + 1, seen)) return YES;
+    if (SNVCChainAllowedSeen(vc.presentedViewController, depth + 1, seen)) return YES;
     if ([vc isKindOfClass:[UINavigationController class]]) {
         UINavigationController *nav = (UINavigationController *)vc;
-        if (SNVCChainAllowed(nav.visibleViewController, depth + 1)) return YES;
-        for (UIViewController *v in nav.viewControllers) if (SNVCChainAllowed(v, depth + 1)) return YES;
+        if (SNVCChainAllowedSeen(nav.visibleViewController, depth + 1, seen)) return YES;
+        for (UIViewController *v in nav.viewControllers) if (SNVCChainAllowedSeen(v, depth + 1, seen)) return YES;
     }
     if ([vc isKindOfClass:[UITabBarController class]]) {
         UITabBarController *tab = (UITabBarController *)vc;
-        if (SNVCChainAllowed(tab.selectedViewController, depth + 1)) return YES;
+        if (SNVCChainAllowedSeen(tab.selectedViewController, depth + 1, seen)) return YES;
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     for (UIViewController *child in vc.childViewControllers) {
-        if (SNVCChainAllowed(child, depth + 1)) return YES;
+        if (SNVCChainAllowedSeen(child, depth + 1, seen)) return YES;
     }
 #pragma clang diagnostic pop
     return NO;
@@ -505,7 +515,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.2.2" forKey:@"version"];
+    [marker setObject:@"1.2.3" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
