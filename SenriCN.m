@@ -329,12 +329,28 @@ static void SNRescanSoon(void) {
     }
 }
 
+// 左滑动作的浮层视图（类名各家不一），它们的 responder 链不可靠且视图会被复用，
+// 所以对这类视图不做页面判定：它们只可能出现在当前页面的左滑菜单里。
+static BOOL SNIsSwipeOverlay(UIView *view) {
+    UIView *v = view;
+    int guard = 0;
+    while (v && guard++ < 8) {
+        NSString *n = NSStringFromClass([v class]);
+        if ([n containsString:@"ContextualAction"] || [n containsString:@"SwipeAction"] ||
+            [n containsString:@"SwipeButton"] || [n containsString:@"SwipeActionsPullView"]) {
+            return YES;
+        }
+        v = v.superview;
+    }
+    return NO;
+}
+
 #pragma mark - UILabel setText:
 
 static void (*sn_orig_UILabel_setText)(id, SEL, NSString *);
 static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
     NSString *out = text;
-    if (SNContextAllowed((UIView *)self)) out = SNTranslate(text);
+    if (SNIsSwipeOverlay((UIView *)self) || SNContextAllowed((UIView *)self)) out = SNTranslate(text);
     sn_orig_UILabel_setText(self, _cmd, out);
 }
 
@@ -343,7 +359,7 @@ static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
 static void (*sn_orig_UIButton_setTitle)(id, SEL, NSString *, UIControlState);
 static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlState state) {
     NSString *out = title;
-    if (SNContextAllowed((UIView *)self)) out = SNTranslate(title);
+    if (SNIsSwipeOverlay((UIView *)self) || SNContextAllowed((UIView *)self)) out = SNTranslate(title);
     sn_orig_UIButton_setTitle(self, _cmd, out, state);
 }
 
@@ -422,6 +438,11 @@ static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyl
     // 左滑动作的浮层挂在独立窗口上，responder 链不可靠；但 action 只可能出现在当前页面的
     // 左滑菜单里，所以这里不做页面判定，直接翻（词表里只有 36 条，不匹配就原样返回）。
     return sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
+}
+
+static id (*sn_orig_UIContextualAction_init)(id, SEL, UIContextualActionStyle, NSString *, id);
+static id sn_UIContextualAction_init(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
+    return sn_orig_UIContextualAction_init(self, _cmd, style, SNTranslate(title), handler);
 }
 
 #pragma mark - UIAction
@@ -538,7 +559,10 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     }
 
     Class contextual = objc_getClass("UIContextualAction");
-    if (contextual) SNReplaceClass(contextual, @selector(contextualActionWithStyle:title:handler:), (IMP)sn_UIContextualAction_action, (IMP *)&sn_orig_UIContextualAction_action);
+    if (contextual) {
+        SNReplaceClass(contextual, @selector(contextualActionWithStyle:title:handler:), (IMP)sn_UIContextualAction_action, (IMP *)&sn_orig_UIContextualAction_action);
+        SNReplaceInstance(contextual, @selector(initWithStyle:title:handler:), (IMP)sn_UIContextualAction_init, (IMP *)&sn_orig_UIContextualAction_init);
+    }
 
     Class actionCls = objc_getClass("UIAction");
     if (actionCls) {
@@ -564,7 +588,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.12" forKey:@"version"];
+    [marker setObject:@"1.1.13" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
