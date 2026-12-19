@@ -259,7 +259,10 @@ static void SNRescan(void) {
             if (vc.isViewLoaded) SNWalkView(vc.view);
         }
 
-        for (UIViewController *child in vc.children) [queue addObject:child];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (UIViewController *child in vc.childViewControllers) [queue addObject:child];
+#pragma clang diagnostic pop
         if (vc.presentedViewController) [queue addObject:vc.presentedViewController];
         if ([vc isKindOfClass:[UINavigationController class]]) {
             UINavigationController *nav = (UINavigationController *)vc;
