@@ -66,14 +66,22 @@ static void SNTranslateLabelsIn(UIView *view) {
     NSString *cls = NSStringFromClass([view class]);
     if ([cls isEqualToString:@"UILabel"] || [cls isEqualToString:@"UIButtonLabel"] || [view isKindOfClass:[UILabel class]]) {
         UILabel *label = (UILabel *)view;
-        if (label.attributedText.length) label.attributedText = SNTranslateAttr(label.attributedText);
-        else label.text = SNTranslate(label.text);
+        if (label.attributedText.length) {
+            NSAttributedString *attr = SNTranslateAttr(label.attributedText);
+            if (attr != label.attributedText) label.attributedText = attr;
+        } else {
+            NSString *text = SNTranslate(label.text);
+            if (text != label.text) label.text = text;
+        }
         return;
     }
     if ([view isKindOfClass:[UIButton class]]) {
         UIButton *button = (UIButton *)view;
         NSString *title = [button titleForState:UIControlStateNormal];
-        if (title.length) [button setTitle:SNTranslate(title) forState:UIControlStateNormal];
+        if (title.length) {
+            NSString *translated = SNTranslate(title);
+            if (translated != title) [button setTitle:translated forState:UIControlStateNormal];
+        }
         return;
     }
     if ([view isKindOfClass:[UITableViewHeaderFooterView class]]) {
@@ -246,6 +254,21 @@ static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NS
     return sn_orig_UIAction_init(self, _cmd, SNTranslate(title), identifier, discoverabilityTitle, attributes, state, handler);
 }
 
+#pragma mark - UITableViewCell（清单类 cell 在 layout 后用配置渲染，这里再兜一遍）
+
+static void (*sn_orig_UITableViewCell_layoutSubviews)(id, SEL);
+static void sn_UITableViewCell_layoutSubviews(id self, SEL _cmd) {
+    sn_orig_UITableViewCell_layoutSubviews(self, _cmd);
+    UIView *content = [(UITableViewCell *)self contentView];
+    if (content) SNWalkView(content);
+}
+
+static void (*sn_orig_UITableView_willDisplayCell)(id, SEL, UITableViewCell *, NSIndexPath *);
+static void sn_UITableView_willDisplayCell(id self, SEL _cmd, UITableViewCell *cell, NSIndexPath *indexPath) {
+    sn_orig_UITableView_willDisplayCell(self, _cmd, cell, indexPath);
+    if (cell) SNWalkView(cell.contentView);
+}
+
 #pragma mark - UIViewController
 
 static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
@@ -305,11 +328,23 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
         SNReplaceInstance(actionCls, @selector(initWithTitle:identifier:discoverabilityTitle:attributes:state:handler:), (IMP)sn_UIAction_init, (IMP *)&sn_orig_UIAction_init);
     }
 
+    Class cell = objc_getClass("UITableViewCell");
+    if (cell) SNReplaceInstance(cell, @selector(layoutSubviews), (IMP)sn_UITableViewCell_layoutSubviews, (IMP *)&sn_orig_UITableViewCell_layoutSubviews);
+
+    Class table = objc_getClass("UITableView");
+    if (table) SNReplaceInstance(table, @selector(willDisplayCell:forRowAtIndexPath:), (IMP)sn_UITableView_willDisplayCell, (IMP *)&sn_orig_UITableView_willDisplayCell);
+
     Class vc = objc_getClass("UIViewController");
     if (vc) {
         SNReplaceInstance(vc, @selector(setTitle:), (IMP)sn_UIViewController_setTitle, (IMP *)&sn_orig_UIViewController_setTitle);
         SNReplaceInstance(vc, @selector(viewDidAppear:), (IMP)sn_UIViewController_viewDidAppear, (IMP *)&sn_orig_UIViewController_viewDidAppear);
     }
+
+    // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
+    NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
+    [marker setObject:[NSDate date] forKey:@"loadedAt"];
+    [marker setObject:@"1.1.1" forKey:@"version"];
+    [marker synchronize];
 
     // 进程启动后先补扫几拍（覆盖启动即渲染 + Swift 异步回填）
     SNRescanSoon();
