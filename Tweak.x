@@ -27,11 +27,13 @@ static NSString *SNTranslate(NSString *text) {
 
     // "sort by…" 这类省略号两种写法都试
     if ([key hasSuffix:@"…"]) {
-        hit = map[[key substringToIndex:key.length - 1] stringByAppendingString:@"..."]];
+        NSString *alt = [[key substringToIndex:key.length - 1] stringByAppendingString:@"..."];
+        hit = map[alt];
         if (hit) return hit;
     }
     if ([key hasSuffix:@"..."]) {
-        hit = map[[key substringToIndex:key.length - 3] stringByAppendingString:@"…"]];
+        NSString *alt = [[key substringToIndex:key.length - 3] stringByAppendingString:@"…"];
+        hit = map[alt];
         if (hit) return hit;
     }
     return text;   // 没命中就原样返回（中文再翻译会自然 miss，不会循环）
@@ -52,7 +54,7 @@ static void SNTranslateViewController(UIViewController *vc) {
 
     SNTranslateView(vc.view);
 
-    for (UIViewController *child in vc.childViewControllers) SNTranslateViewController(child);
+    for (UIViewController *child in vc.children) SNTranslateViewController(child);
     SNTranslateViewController(vc.presentedViewController);
 }
 
@@ -87,14 +89,19 @@ static void SNTranslateView(UIView *view) {
 
 // 有些界面是异步填充的（Swift 侧数据回来才 setText），出现后再补扫两次
 static void SNRescan(void) {
-    UIWindow *keyWindow = nil;
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (w.isKeyWindow) { keyWindow = w; break; }
+    UIWindow *target = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (!w.rootViewController) continue;
+            if (w.isKeyWindow) { target = w; break; }
+            if (!target) target = w;   // 兜底：没有 keyWindow 就取第一个有根控制器的窗口
+        }
+        if (target.isKeyWindow) break;
     }
-    if (!keyWindow) keyWindow = [UIApplication sharedApplication].keyWindow;
-    if (!keyWindow) return;
+    if (!target) return;
 
-    SNTranslateViewController(keyWindow.rootViewController);
+    SNTranslateViewController(target.rootViewController);
 }
 
 static void SNRescanSoon(void) {
