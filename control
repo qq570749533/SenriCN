@@ -1,0 +1,9 @@
+Package: com.sini.senricn
+Name: SenriCN 汉化源码
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Description: Senri 简体中文汉化（运行时替换，源码工程）
+Maintainer: sini921
+Author: sini921
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 14.0)
