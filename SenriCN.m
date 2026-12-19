@@ -367,8 +367,14 @@ static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlSt
 
 static id (*sn_orig_UIBarButtonItem_init)(id, SEL, NSString *, UIBarButtonItemStyle, id, SEL);
 static id sn_UIBarButtonItem_init(id self, SEL _cmd, NSString *title, UIBarButtonItemStyle style, id target, SEL action) {
-    if (!SNVCAllowed(SNTopVisibleVC())) return sn_orig_UIBarButtonItem_init(self, _cmd, title, style, target, action);
-    return sn_orig_UIBarButtonItem_init(self, _cmd, SNTranslate(title), style, target, action);
+    // target 通常就是创建它的控制器；这里直接按 target 判定，不依赖窗口/当前页面，避免时序问题
+    BOOL allow = NO;
+    if ([target isKindOfClass:[UIViewController class]]) {
+        allow = SNVCChainAllowed((UIViewController *)target, 0);
+    } else {
+        allow = SNVCChainAllowed(SNTopVisibleVC(), 0);
+    }
+    return sn_orig_UIBarButtonItem_init(self, _cmd, allow ? SNTranslate(title) : title, style, target, action);
 }
 
 static void (*sn_orig_UIBarButtonItem_setTitle)(id, SEL, NSString *);
@@ -515,6 +521,19 @@ static void sn_UITableView_willDisplayCell(id self, SEL _cmd, UITableViewCell *c
     SNWalkView(cell.contentView);
 }
 
+#pragma mark - UINavigationBar（每次布局都把 item 标题重清一遍，压掉英文回写）
+
+static void (*sn_orig_UINavigationBar_layoutSubviews)(id, SEL);
+static void sn_UINavigationBar_layoutSubviews(id self, SEL _cmd) {
+    sn_orig_UINavigationBar_layoutSubviews(self, _cmd);
+    UINavigationBar *bar = (UINavigationBar *)self;
+    if (!SNVCChainAllowed(SNTopVisibleVC(), 0)) return;
+    for (UINavigationItem *item in bar.items) {
+        if (item.title.length) item.title = SNTranslate(item.title);
+        SNTranslateNavigationItem(item);
+    }
+}
+
 #pragma mark - UIViewController
 
 static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
@@ -619,6 +638,9 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     Class uiView = objc_getClass("UIView");
     if (uiView) SNReplaceInstance(uiView, @selector(didMoveToWindow), (IMP)sn_UIView_didMoveToWindow, (IMP *)&sn_orig_UIView_didMoveToWindow);
 
+    Class navBar = objc_getClass("UINavigationBar");
+    if (navBar) SNReplaceInstance(navBar, @selector(layoutSubviews), (IMP)sn_UINavigationBar_layoutSubviews, (IMP *)&sn_orig_UINavigationBar_layoutSubviews);
+
     Class vc = objc_getClass("UIViewController");
     if (vc) {
         SNReplaceInstance(vc, @selector(setTitle:), (IMP)sn_UIViewController_setTitle, (IMP *)&sn_orig_UIViewController_setTitle);
@@ -628,7 +650,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.14" forKey:@"version"];
+    [marker setObject:@"1.1.15" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
