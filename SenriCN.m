@@ -294,8 +294,8 @@ static void SNRescan(void) {
 }
 
 static void SNRescanSoon(void) {
-    static const double delays[] = {0.05, 0.30, 0.80, 1.60, 3.00};
-    for (int i = 0; i < 5; i++) {
+    static const double delays[] = {0.0, 0.08, 0.25, 0.60, 1.20, 2.50};
+    for (int i = 0; i < 6; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             SNRescan();
@@ -455,6 +455,22 @@ static void sn_UIViewController_viewDidAppear(id self, SEL _cmd, BOOL animated) 
     if (SNVCAllowed((UIViewController *)self)) SNRescanSoon();
 }
 
+#pragma mark - 左滑动作按钮（手指划开才建视图，挂到窗口的瞬间就翻）
+
+static void (*sn_orig_UIView_didMoveToWindow)(id, SEL);
+static void sn_UIView_didMoveToWindow(id self, SEL _cmd) {
+    sn_orig_UIView_didMoveToWindow(self, _cmd);
+    UIView *view = (UIView *)self;
+    if (!view.window) return;
+    NSString *cls = NSStringFromClass([view class]);
+    if (![cls containsString:@"ContextualAction"] && ![cls containsString:@"SwipeAction"] &&
+        ![cls containsString:@"SwipeButton"]) {
+        return;
+    }
+    if (!SNContextAllowed(view)) return;
+    SNWalkView(view);
+}
+
 #pragma mark - 安装
 
 __attribute__((constructor)) static void SNInstallHooks(void) {
@@ -507,6 +523,9 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     Class table = objc_getClass("UITableView");
     if (table) SNReplaceInstance(table, @selector(willDisplayCell:forRowAtIndexPath:), (IMP)sn_UITableView_willDisplayCell, (IMP *)&sn_orig_UITableView_willDisplayCell);
 
+    Class uiView = objc_getClass("UIView");
+    if (uiView) SNReplaceInstance(uiView, @selector(didMoveToWindow), (IMP)sn_UIView_didMoveToWindow, (IMP *)&sn_orig_UIView_didMoveToWindow);
+
     Class vc = objc_getClass("UIViewController");
     if (vc) {
         SNReplaceInstance(vc, @selector(setTitle:), (IMP)sn_UIViewController_setTitle, (IMP *)&sn_orig_UIViewController_setTitle);
@@ -516,7 +535,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.7" forKey:@"version"];
+    [marker setObject:@"1.1.8" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
