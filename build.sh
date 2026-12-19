@@ -28,7 +28,7 @@ strip -x build/SenriCN.dylib || true
 ldid -S build/SenriCN.dylib
 chmod 755 build/SenriCN.dylib
 
-cp build/SenriCN.dylib build/SenriCN.plist build/root/Library/MobileSubstrate/DynamicLibraries/
+cp build/SenriCN.dylib SenriCN.plist build/root/Library/MobileSubstrate/DynamicLibraries/
 cp control build/root/DEBIAN/control
 chmod 644 build/root/DEBIAN/control
 chmod 755 build/root/DEBIAN
