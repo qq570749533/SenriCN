@@ -4,8 +4,10 @@
 // 钩子清单与上游 Senri_CN.dylib 构造函数逐块对齐（反汇编确认）：
 //   UILabel setText:
 //   UIButton setTitle:forState:
+//   UIBarButtonItem initWithTitle:style:target:action:
 //   UIBarButtonItem setTitle:
 //   UINavigationItem setTitle:
+//   UIViewController setTitle:
 //   UIAlertController alertControllerWithTitle:message:preferredStyle:
 //   UIAlertController setMessage:
 //   UIAlertAction actionWithTitle:style:handler:
@@ -397,7 +399,19 @@ static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlSt
     sn_orig_UIButton_setTitle(self, _cmd, out, state);
 }
 
-#pragma mark - UIBarButtonItem setTitle:
+#pragma mark - UIBarButtonItem
+
+static id (*sn_orig_UIBarButtonItem_init)(id, SEL, NSString *, UIBarButtonItemStyle, id, SEL);
+static id sn_UIBarButtonItem_init(id self, SEL _cmd, NSString *title, UIBarButtonItemStyle style, id target, SEL action) {
+    // target 通常就是创建它的控制器；按 target 判定，不依赖窗口/当前页面时序。
+    BOOL allow = NO;
+    if ([target isKindOfClass:[UIViewController class]]) {
+        allow = SNVCChainAllowed((UIViewController *)target, 0);
+    } else {
+        allow = SNVCChainAllowed(SNTopVisibleVC(), 0);
+    }
+    return sn_orig_UIBarButtonItem_init(self, _cmd, allow ? SNTranslate(title) : title, style, target, action);
+}
 
 static void (*sn_orig_UIBarButtonItem_setTitle)(id, SEL, NSString *);
 static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
@@ -469,6 +483,20 @@ static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NS
 
 #pragma mark - UIViewController
 
+static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
+static void sn_UIViewController_setTitle(id self, SEL _cmd, NSString *title) {
+    if ([self isKindOfClass:[UINavigationController class]] ||
+        [self isKindOfClass:[UITabBarController class]]) {
+        sn_orig_UIViewController_setTitle(self, _cmd, title);
+        return;
+    }
+    if (SNVCAllowed((UIViewController *)self)) {
+        sn_orig_UIViewController_setTitle(self, _cmd, SNTranslate(title));
+        return;
+    }
+    sn_orig_UIViewController_setTitle(self, _cmd, title);
+}
+
 static void (*sn_orig_UIViewController_viewDidAppear)(id, SEL, BOOL);
 static void sn_UIViewController_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     sn_orig_UIViewController_viewDidAppear(self, _cmd, animated);
@@ -485,7 +513,10 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     if (button) SNReplaceInstance(button, @selector(setTitle:forState:), (IMP)sn_UIButton_setTitle, (IMP *)&sn_orig_UIButton_setTitle);
 
     Class barItem = objc_getClass("UIBarButtonItem");
-    if (barItem) SNReplaceInstance(barItem, @selector(setTitle:), (IMP)sn_UIBarButtonItem_setTitle, (IMP *)&sn_orig_UIBarButtonItem_setTitle);
+    if (barItem) {
+        SNReplaceInstance(barItem, @selector(initWithTitle:style:target:action:), (IMP)sn_UIBarButtonItem_init, (IMP *)&sn_orig_UIBarButtonItem_init);
+        SNReplaceInstance(barItem, @selector(setTitle:), (IMP)sn_UIBarButtonItem_setTitle, (IMP *)&sn_orig_UIBarButtonItem_setTitle);
+    }
 
     Class navItem = objc_getClass("UINavigationItem");
     if (navItem) SNReplaceInstance(navItem, @selector(setTitle:), (IMP)sn_UINavigationItem_setTitle, (IMP *)&sn_orig_UINavigationItem_setTitle);
@@ -512,12 +543,15 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     }
 
     Class vc = objc_getClass("UIViewController");
-    if (vc) SNReplaceInstance(vc, @selector(viewDidAppear:), (IMP)sn_UIViewController_viewDidAppear, (IMP *)&sn_orig_UIViewController_viewDidAppear);
+    if (vc) {
+        SNReplaceInstance(vc, @selector(setTitle:), (IMP)sn_UIViewController_setTitle, (IMP *)&sn_orig_UIViewController_setTitle);
+        SNReplaceInstance(vc, @selector(viewDidAppear:), (IMP)sn_UIViewController_viewDidAppear, (IMP *)&sn_orig_UIViewController_viewDidAppear);
+    }
 
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.3.1" forKey:@"version"];
+    [marker setObject:@"1.3.2" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
