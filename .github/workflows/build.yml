@@ -15,7 +15,7 @@ jobs:
         run: brew install ldid dpkg
 
       - name: Build deb
-        run: bash build.sh source
+        run: bash build.sh
 
       - name: Show load commands
         run: |
@@ -25,4 +25,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: SenriCN-deb
-          path: com.sini.senricn_*.deb
+          path: com.senrizh.cn_*.deb
