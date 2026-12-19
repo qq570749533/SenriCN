@@ -431,18 +431,53 @@ static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActio
     return sn_orig_UIAlertAction_init(self, _cmd, SNTranslate(title), style, handler);
 }
 
+static void SNForceActionTitle(id action);
+
 #pragma mark - UIContextualAction
 
 static id (*sn_orig_UIContextualAction_action)(id, SEL, UIContextualActionStyle, NSString *, id);
 static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
     // 左滑动作的浮层挂在独立窗口上，responder 链不可靠；但 action 只可能出现在当前页面的
     // 左滑菜单里，所以这里不做页面判定，直接翻（词表里只有 36 条，不匹配就原样返回）。
-    return sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
+    id action = sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
+    SNForceActionTitle(action);
+    return action;
 }
 
 static id (*sn_orig_UIContextualAction_init)(id, SEL, UIContextualActionStyle, NSString *, id);
 static id sn_UIContextualAction_init(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
-    return sn_orig_UIContextualAction_init(self, _cmd, style, SNTranslate(title), handler);
+    id action = sn_orig_UIContextualAction_init(self, _cmd, style, SNTranslate(title), handler);
+    SNForceActionTitle(action);
+    return action;
+}
+
+#pragma mark - 直接改 UIContextualAction 的标题（视图层追不上，只能改源头）
+
+// UIContextualAction.title 是 readonly，但它内部存在 _title 实例变量里；
+// 视图复用时系统直接读这个值渲染，所以必须把它本身换掉，而不是去改 label。
+static void SNForceActionTitle(id action) {
+    if (!action) return;
+    NSString *title = nil;
+    @try { title = [action valueForKey:@"title"]; } @catch (__unused NSException *e) { return; }
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) return;
+    NSString *cn = SNTranslate(title);
+    if (cn == title || [cn isEqualToString:title]) return;
+
+    Ivar iv = NULL;
+    for (Class cls = [action class]; cls && !iv; cls = class_getSuperclass(cls)) {
+        iv = class_getInstanceVariable(cls, "_title");
+    }
+    if (iv) {
+        @try { object_setIvar(action, iv, cn); } @catch (__unused NSException *e) {}
+        return;
+    }
+    @try { [action setValue:cn forKey:@"title"]; } @catch (__unused NSException *e) {}
+}
+
+static id (*sn_orig_UISwipeActionsConfiguration_config)(id, SEL, NSArray<UIContextualAction *> *);
+static id sn_UISwipeActionsConfiguration_config(id self, SEL _cmd, NSArray<UIContextualAction *> *actions) {
+    for (id a in actions) SNForceActionTitle(a);
+    return sn_orig_UISwipeActionsConfiguration_config(self, _cmd, actions);
 }
 
 #pragma mark - UIAction
@@ -559,6 +594,11 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     }
 
     Class contextual = objc_getClass("UIContextualAction");
+    Class swipeConfig = objc_getClass("UISwipeActionsConfiguration");
+    if (swipeConfig) {
+        SNReplaceClass(swipeConfig, @selector(configurationWithActions:), (IMP)sn_UISwipeActionsConfiguration_config, (IMP *)&sn_orig_UISwipeActionsConfiguration_config);
+    }
+
     if (contextual) {
         SNReplaceClass(contextual, @selector(contextualActionWithStyle:title:handler:), (IMP)sn_UIContextualAction_action, (IMP *)&sn_orig_UIContextualAction_action);
         SNReplaceInstance(contextual, @selector(initWithStyle:title:handler:), (IMP)sn_UIContextualAction_init, (IMP *)&sn_orig_UIContextualAction_init);
@@ -588,7 +628,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.13" forKey:@"version"];
+    [marker setObject:@"1.1.14" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
