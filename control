@@ -1,8 +1,8 @@
 Package: com.senrizh.cn
 Name: Senri简体中文包
-Version: 1.3.3
+Version: 1.3.4
 Architecture: iphoneos-arm64e
-Description: Senri 设置界面简体中文汉化（arm64e 原生重编，运行时定向替换）
+Description: Senri 设置界面简体中文汉化
 Maintainer: sini921
 Author: sini921
 Section: Tweaks
