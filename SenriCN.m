@@ -45,27 +45,6 @@ static NSAttributedString *SNTranslateAttr(NSAttributedString *attr) {
     return m;
 }
 
-// 这些是“通用短词”，在系统页里也可能是英文，必须靠页面判定才翻
-static BOOL SNIsGenericKey(NSString *key) {
-    static NSSet<NSString *> *generic;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        generic = [NSSet setWithArray:@[ @"cancel", @"body", @"general", @"date", @"title",
-                                         @"application", @"subtitle", @"filter", @"records",
-                                         @"attachments", @"remove", @"delete all" ]];
-    });
-    return [generic containsObject:key];
-}
-
-// 不受页面判定限制：用于 Senri 独有的整句/长词（系统页在中文环境下不会出现这些英文串），
-// 左滑动作按钮这类“浮层挂在独立窗口、时序不稳定”的地方靠它保证当帧就是中文。
-static NSString *SNTranslateForced(NSString *text) {
-    if (![text isKindOfClass:[NSString class]] || text.length == 0) return text;
-    NSString *key = [[text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-    if (SNIsGenericKey(key)) return text;
-    return SNTranslate(text);
-}
-
 #pragma mark - 控制器白名单（与上游 __cfstring 前 9 条完全一致）
 
 static BOOL SNClassNameAllowed(NSString *name) {
@@ -356,7 +335,6 @@ static void (*sn_orig_UILabel_setText)(id, SEL, NSString *);
 static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
     NSString *out = text;
     if (SNContextAllowed((UIView *)self)) out = SNTranslate(text);
-    else out = SNTranslateForced(text);
     sn_orig_UILabel_setText(self, _cmd, out);
 }
 
@@ -366,7 +344,6 @@ static void (*sn_orig_UIButton_setTitle)(id, SEL, NSString *, UIControlState);
 static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlState state) {
     NSString *out = title;
     if (SNContextAllowed((UIView *)self)) out = SNTranslate(title);
-    else out = SNTranslateForced(title);
     sn_orig_UIButton_setTitle(self, _cmd, out, state);
 }
 
@@ -442,8 +419,9 @@ static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActio
 
 static id (*sn_orig_UIContextualAction_action)(id, SEL, UIContextualActionStyle, NSString *, id);
 static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
-    NSString *out = SNVCAllowed(SNTopVisibleVC()) ? SNTranslate(title) : SNTranslateForced(title);
-    return sn_orig_UIContextualAction_action(self, _cmd, style, out, handler);
+    // 左滑动作的浮层挂在独立窗口上，responder 链不可靠；但 action 只可能出现在当前页面的
+    // 左滑菜单里，所以这里不做页面判定，直接翻（词表里只有 36 条，不匹配就原样返回）。
+    return sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
 }
 
 #pragma mark - UIAction
@@ -586,7 +564,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.11" forKey:@"version"];
+    [marker setObject:@"1.1.12" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
