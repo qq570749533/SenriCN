@@ -112,7 +112,7 @@ static BOOL SNVCAllowed(UIViewController *vc) {
 
     static char kCacheKey;
     NSNumber *cached = objc_getAssociatedObject(vc, &kCacheKey);
-    if (cached) return cached.boolValue;
+    if (cached && cached.boolValue) return YES;   // 只缓存命中，判否的结果不缓存（页面可能还没建完）
 
     BOOL ok = NO;
     for (Class cls = [vc class]; cls; cls = class_getSuperclass(cls)) {
@@ -137,30 +137,48 @@ static BOOL SNVCAllowed(UIViewController *vc) {
         }
     }
 
-    objc_setAssociatedObject(vc, &kCacheKey, @(ok), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (ok) objc_setAssociatedObject(vc, &kCacheKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return ok;
 }
 
 // 视图所属页面是否属于 Senri：沿 nextResponder 找到第一个非容器控制器即为结论；
 // 完全不在视图层级里（cell 配置阶段）时，退回“当前最上层页面”。
+static BOOL SNVCChainAllowed(UIViewController *vc, int depth) {
+    if (!vc || depth > 12) return NO;
+    if (SNVCAllowed(vc)) return YES;
+    if (SNVCChainAllowed(vc.presentingViewController, depth + 1)) return YES;
+    if (SNVCChainAllowed(vc.presentedViewController, depth + 1)) return YES;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)vc;
+        if (SNVCChainAllowed(nav.visibleViewController, depth + 1)) return YES;
+        for (UIViewController *v in nav.viewControllers) if (SNVCChainAllowed(v, depth + 1)) return YES;
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        UITabBarController *tab = (UITabBarController *)vc;
+        if (SNVCChainAllowed(tab.selectedViewController, depth + 1)) return YES;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIViewController *child in vc.childViewControllers) {
+        if (SNVCChainAllowed(child, depth + 1)) return YES;
+    }
+#pragma clang diagnostic pop
+    return NO;
+}
+
 static BOOL SNContextAllowed(UIView *view) {
     UIResponder *responder = view;
     int guard = 0;
+    BOOL sawVC = NO;
     while (responder && guard++ < 64) {
         if ([responder isKindOfClass:[UIViewController class]]) {
-            UIViewController *vc = (UIViewController *)responder;
-            if ([vc isKindOfClass:[UINavigationController class]]) {
-                UIViewController *v = ((UINavigationController *)vc).visibleViewController;
-                if (v && SNVCAllowed(v)) return YES;
-            } else if ([vc isKindOfClass:[UITabBarController class]]) {
-                if (SNVCAllowed(((UITabBarController *)vc).selectedViewController)) return YES;
-            } else {
-                return SNVCAllowed(vc);
-            }
+            sawVC = YES;
+            if (SNVCChainAllowed((UIViewController *)responder, 0)) return YES;
         }
         responder = [responder nextResponder];
     }
-    return SNVCAllowed(SNTopVisibleVC());
+    if (sawVC) return NO;
+    return SNVCChainAllowed(SNTopVisibleVC(), 0);
 }
 
 #pragma mark - Hook 工具
@@ -498,7 +516,7 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.sini.senricn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.sini.senricn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.1.6" forKey:@"version"];
+    [marker setObject:@"1.1.7" forKey:@"version"];
     [marker synchronize];
 
     SNRescanSoon();
