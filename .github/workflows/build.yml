@@ -19,8 +19,8 @@ jobs:
 
       - name: Show load commands
         run: |
-          otool -L build/SenriCN.dylib
-          otool -hv build/SenriCN.dylib
+          otool -L build/root/Library/MobileSubstrate/DynamicLibraries/SenriCN.dylib
+          otool -hv build/root/Library/MobileSubstrate/DynamicLibraries/SenriCN.dylib
 
       - uses: actions/upload-artifact@v4
         with:
