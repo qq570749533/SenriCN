@@ -206,30 +206,34 @@ static BOOL SNClassNameAllowed(Class cls) {
 
 static UIViewController *SNTopVisibleVCRaw(void) {
     if (![NSThread isMainThread]) return nil;
-    UIWindow *key = nil, *fallback = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w.isKeyWindow) key = w;
-            if (!fallback || w.windowLevel > fallback.windowLevel) fallback = w;
+    @try {
+        UIWindow *key = nil, *fallback = nil;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) key = w;
+                if (!fallback || w.windowLevel > fallback.windowLevel) fallback = w;
+            }
         }
+        UIViewController *vc = (key ?: fallback).rootViewController;
+        UIViewController *prev = nil;
+        while (vc && vc != prev) {
+            prev = vc;
+            if ([vc isKindOfClass:[UINavigationController class]]) {
+                UIViewController *v = ((UINavigationController *)vc).visibleViewController;
+                if (v && v != vc) { vc = v; continue; }
+            }
+            if ([vc isKindOfClass:[UITabBarController class]]) {
+                UIViewController *v = ((UITabBarController *)vc).selectedViewController;
+                if (v && v != vc) { vc = v; continue; }
+            }
+            if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
+            break;
+        }
+        return vc;
+    } @catch (NSException *e) {
+        return nil;
     }
-    UIViewController *vc = (key ?: fallback).rootViewController;
-    UIViewController *prev = nil;
-    while (vc && vc != prev) {
-        prev = vc;
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            UIViewController *v = ((UINavigationController *)vc).visibleViewController;
-            if (v && v != vc) { vc = v; continue; }
-        }
-        if ([vc isKindOfClass:[UITabBarController class]]) {
-            UIViewController *v = ((UITabBarController *)vc).selectedViewController;
-            if (v && v != vc) { vc = v; continue; }
-        }
-        if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
-        break;
-    }
-    return vc;
 }
 
 static UIViewController *SNTopVisibleVC(void) {
@@ -251,34 +255,37 @@ static char kSNVCKey;
 // 控制器是否属于 Senri：先看类名，再看它承载的视图类名 / 直接子视图类名（覆盖 SwiftUI 容器）
 static BOOL SNVCAllowed(UIViewController *vc) {
     if (!vc) return NO;
+    @try {
+        NSDictionary *cached = objc_getAssociatedObject(vc, &kSNVCKey);
+        if (cached && [cached[@"gen"] unsignedIntegerValue] == sGeneration) {
+            return [cached[@"ok"] boolValue];
+        }
 
-    NSDictionary *cached = objc_getAssociatedObject(vc, &kSNVCKey);
-    if (cached && [cached[@"gen"] unsignedIntegerValue] == sGeneration) {
-        return [cached[@"ok"] boolValue];
-    }
-
-    BOOL ok = SNClassNameAllowed([vc class]);
-    if (!ok && vc.isViewLoaded) {
-        UIView *root = vc.view;
-        if (root && SNClassNameAllowed([root class])) ok = YES;
-        if (!ok && root) {
-            for (UIView *sub in root.subviews) {
-                if (SNClassNameAllowed([sub class])) { ok = YES; break; }
+        BOOL ok = SNClassNameAllowed([vc class]);
+        if (!ok && vc.isViewLoaded) {
+            UIView *root = vc.view;
+            if (root && SNClassNameAllowed([root class])) ok = YES;
+            if (!ok && root) {
+                for (UIView *sub in root.subviews) {
+                    if (SNClassNameAllowed([sub class])) { ok = YES; break; }
+                }
             }
         }
-    }
-    // SwiftUI 托管控制器：自身类名没有线索，交给“当前最上层页面”判断
-    if (!ok) {
-        const char *name = class_getName([vc class]);
-        if (name && strstr(name, "HostingController")) {
-            UIViewController *top = SNTopVisibleVC();
-            if (top && top != vc && SNClassNameAllowed([top class])) ok = YES;
+        // SwiftUI 托管控制器：自身类名没有线索，交给“当前最上层页面”判断
+        if (!ok) {
+            const char *name = class_getName([vc class]);
+            if (name && strstr(name, "HostingController")) {
+                UIViewController *top = SNTopVisibleVC();
+                if (top && top != vc && SNClassNameAllowed([top class])) ok = YES;
+            }
         }
-    }
 
-    objc_setAssociatedObject(vc, &kSNVCKey, @{ @"gen": @(sGeneration), @"ok": @(ok) },
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return ok;
+        objc_setAssociatedObject(vc, &kSNVCKey, @{ @"gen": @(sGeneration), @"ok": @(ok) },
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return ok;
+    } @catch (NSException *e) {
+        return NO;
+    }
 }
 
 // 当前最上层页面是否属于 Senri；alert / action / bar button 等无自身控制器的钩子统一走这个守卫。
@@ -367,24 +374,28 @@ static BOOL SNAnyWindowHasSenri(void) {
 
 static BOOL SNContextAllowed(UIView *view) {
     if (!view) return NO;
-    UIResponder *responder = view;
-    int guard = 0;
-    UIViewController *firstVC = nil;
-    while (responder && guard++ < 64) {
-        if ([responder isKindOfClass:[UIViewController class]]) {
-            if (!firstVC) firstVC = (UIViewController *)responder;
-            if (SNVCChainAllowed((UIViewController *)responder, 0)) return YES;
+    @try {
+        UIResponder *responder = view;
+        int guard = 0;
+        UIViewController *firstVC = nil;
+        while (responder && guard++ < 64) {
+            if ([responder isKindOfClass:[UIViewController class]]) {
+                if (!firstVC) firstVC = (UIViewController *)responder;
+                if (SNVCChainAllowed((UIViewController *)responder, 0)) return YES;
+            }
+            responder = [responder nextResponder];
         }
-        responder = [responder nextResponder];
+        // 链上能定位到控制器时：系统页拒绝；第三方 tweak 控制器（非 Senri）直接拒绝，
+        // 不再反查全窗口 / 最上层页面。那条回退只在链上根本没有控制器时才需要。
+        if (firstVC) {
+            if (SNVCIsSystemSettings(firstVC)) return NO;
+            if (SNVCIsThirdPartyTweak(firstVC)) return NO;
+        }
+        if (SNAnyWindowHasSenri()) return YES;
+        return SNVCChainAllowed(SNTopVisibleVC(), 0);
+    } @catch (NSException *e) {
+        return NO;
     }
-    // 链上能定位到控制器时：系统页拒绝；第三方 tweak 控制器（非 Senri）直接拒绝，
-    // 不再反查全窗口 / 最上层页面。那条回退只在链上根本没有控制器时才需要。
-    if (firstVC) {
-        if (SNVCIsSystemSettings(firstVC)) return NO;
-        if (SNVCIsThirdPartyTweak(firstVC)) return NO;
-    }
-    if (SNAnyWindowHasSenri()) return YES;
-    return SNVCChainAllowed(SNTopVisibleVC(), 0);
 }
 
 #pragma mark - Hook 工具
