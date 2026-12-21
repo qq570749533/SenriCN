@@ -19,7 +19,7 @@ xcrun --sdk iphoneos clang \
   -dynamiclib -arch ${ARCH} -miphoneos-version-min=14.0 \
   -fobjc-arc -fblocks -O2 -fvisibility=hidden \
   -isysroot "$SDK" \
-  -framework UIKit -framework Foundation \
+  -framework UIKit -framework Foundation -framework QuartzCore \
   -install_name "@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/SenriCN.dylib" \
   -o build/SenriCN.dylib \
   SenriCN.m SenriCNStrings.m
