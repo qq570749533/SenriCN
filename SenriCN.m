@@ -168,7 +168,7 @@ static SNClassInfo SNClassInfoFor(Class cls) {
     if (!cls) return info;
 
     NSMapTable *cache = SNClassInfoCache();
-    NSNumber *hit = [cache objectForKey:(__bridge id)(void *)cls];
+    NSNumber *hit = [cache objectForKey:(id)cls];
     if (!hit) {
         unsigned bits = 0;
         const char *name = class_getName(cls);
@@ -186,7 +186,7 @@ static SNClassInfo SNClassInfoFor(Class cls) {
             }
         }
         hit = @(bits);
-        [cache setObject:hit forKey:(__bridge id)(void *)cls];
+        [cache setObject:hit forKey:(id)cls];
     }
 
     unsigned bits = hit.unsignedIntValue;
@@ -314,9 +314,12 @@ static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, int *budget, N
         UITabBarController *tab = (UITabBarController *)vc;
         if (SNVCChainAllowedSeen(tab.selectedViewController, depth + 1, budget, seen)) return YES;
     }
-    for (UIViewController *child in vc.children) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIViewController *child in vc.childViewControllers) {
         if (SNVCChainAllowedSeen(child, depth + 1, budget, seen)) return YES;
     }
+#pragma clang diagnostic pop
     return NO;
 }
 
@@ -482,7 +485,10 @@ static void SNRescan(void) {
             if (vc.isViewLoaded) SNWalkView(vc.view, 0);
         }
 
-        for (UIViewController *child in vc.children) [queue addObject:child];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (UIViewController *child in vc.childViewControllers) [queue addObject:child];
+#pragma clang diagnostic pop
         if (vc.presentedViewController) [queue addObject:vc.presentedViewController];
         if ([vc isKindOfClass:[UINavigationController class]]) {
             UINavigationController *nav = (UINavigationController *)vc;
