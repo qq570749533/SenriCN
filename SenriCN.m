@@ -1,13 +1,13 @@
 // SenriCN —— Senri 简体中文汉化（运行时字符串替换）
 // 目标进程：com.apple.Preferences
 //
-// 钩子清单与上游 Senri_CN.dylib 构造函数逐块对齐（反汇编确认）：
+// 钩子清单与上游 Senri_CN.dylib 构造函数逐块对齐（反汇编 reference/Senri_CN_original.dylib 确认）：
 //   UILabel setText:
 //   UIButton setTitle:forState:
 //   UIBarButtonItem initWithTitle:style:target:action:
 //   UIBarButtonItem setTitle:
 //   UINavigationItem setTitle:
-//   UIViewController setTitle:
+//   UIViewController setTitle:              ← 比上游多这一条（1.3.2 为修 Records 标题延迟加的）
 //   UIAlertController alertControllerWithTitle:message:preferredStyle:
 //   UIAlertController setMessage:
 //   UIAlertAction actionWithTitle:style:handler:
@@ -16,10 +16,21 @@
 //   UIAction actionWithTitle:identifier:handler:
 //   UIAction initWithTitle:identifier:discoverabilityTitle:attributes:state:handler:
 //   UIViewController viewDidAppear:
+// 所有钩子都只是“调原实现，把文案换成中文”，不改变控制流、不改返回值、不碰数据源。
+//
+// 1.3.5：判定全部加缓存。热路径（setText: 这类全进程每秒成百上千次的入口）
+// 原来每次都要 NSStringFromClass + containsString + 沿控制器链递归，
+// 列表首屏铺 cell 时会把主线程拖住，表现就是进列表偶尔一片空白。
+// 现在：进程级门禁（Senri 不在就一条 BOOL 放行）→ Class 指针缓存 → 控制器“代”缓存 → 窗口反查 0.08s 复用。
+//
 // 不依赖 CydiaSubstrate / Logos，只用 libobjc 的 method_setImplementation，
 // rootless / roothide（/var/jb、.jbroot）下都能加载。
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach-o/dyld.h>
 #import <objc/runtime.h>
+#import <stdlib.h>
+#import <string.h>
 #import "SenriCNStrings.h"
 
 #pragma mark - 词表
@@ -80,34 +91,120 @@ static NSAttributedString *SNTranslateAttr(NSAttributedString *attr) {
     return m;
 }
 
-#pragma mark - 控制器白名单（与上游 __cfstring 前 9 条完全一致）
+#pragma mark - 进程级门禁：Senri 不在这个进程里，钩子一律放行
 
-static BOOL SNClassNameAllowed(NSString *name) {
-    if (name.length == 0) return NO;
+static BOOL sSenriLoaded = NO;
+static NSTimeInterval sLastProbe = 0;
+static NSTimeInterval sLastImageScan = 0;
 
-    // Swift 类名以模块名开头，模块名本身就是 SenriPreferencesHook，这一条兜住绝大多数情况
-    if ([name containsString:@"Senri"]) return YES;
+static NSTimeInterval SNNow(void) { return CACurrentMediaTime(); }
 
-    static NSArray<NSString *> *names;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        names = @[ @"NotificationRecordsViewController",
-                   @"NotificationDetailListViewController",
-                   @"NotificationBlocklistViewController",
-                   @"RNotificationBlocklistViewController",
-                   @"SNRNotificationBlocklistViewController",
-                   @"ApplicationSelectorViewController",
-                   @"ImageViewerController",
-                   @"BulletinBoardController",
-                   @"PersonalOnboardingController" ];
-    });
-    for (NSString *n in names) {
-        if ([name containsString:n]) return YES;
+// Swift 运行时类名带模块前缀（SenriPreferencesHook.NotificationRecordsViewController），
+// 模块名不确定，所以定点查失败后再扫一次已加载镜像的路径，找 "Senri" 字样。
+static const char * const kSenriClassNames[] = {
+    "NotificationRecordsViewController",
+    "NotificationDetailListViewController",
+    "NotificationBlocklistViewController",
+    "RNotificationBlocklistViewController",
+    "SNRNotificationBlocklistViewController",
+    "ApplicationSelectorViewController",
+    "ImageViewerController",
+    "BulletinBoardController",
+    "PersonalOnboardingController",
+    NULL
+};
+
+static BOOL SNScanImagesForSenri(void) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "Senri")) return YES;
     }
     return NO;
 }
 
-static UIViewController *SNTopVisibleVC(void) {
+static BOOL SNSenriLoaded(void) {
+    if (sSenriLoaded) return YES;
+
+    NSTimeInterval now = SNNow();
+    if (sLastProbe != 0 && now - sLastProbe < 0.2) return NO;
+    sLastProbe = now;
+
+    for (int i = 0; kSenriClassNames[i]; i++) {
+        if (objc_getClass(kSenriClassNames[i])) { sSenriLoaded = YES; return YES; }
+    }
+    // 镜像扫描比定点查贵，1s 最多一次
+    if (now - sLastImageScan >= 1.0) {
+        sLastImageScan = now;
+        if (SNScanImagesForSenri()) { sSenriLoaded = YES; return YES; }
+    }
+    return NO;
+}
+
+#pragma mark - 类名判定（按 Class 指针缓存）
+
+enum {
+    SNClassFlagAllowed = 1 << 0,     // 属于 Senri
+    SNClassFlagSystem  = 1 << 1,     // 系统设置页族（PS*）
+};
+
+typedef struct {
+    BOOL allowed;
+    BOOL system;
+} SNClassInfo;
+
+static NSMapTable *SNClassInfoCache(void) {
+    static NSMapTable *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality)
+                                      valueOptions:NSPointerFunctionsStrongMemory];
+    });
+    return table;
+}
+
+static SNClassInfo SNClassInfoFor(Class cls) {
+    SNClassInfo info = { NO, NO };
+    if (!cls) return info;
+
+    NSMapTable *cache = SNClassInfoCache();
+    NSNumber *hit = [cache objectForKey:(__bridge id)(void *)cls];
+    if (!hit) {
+        unsigned bits = 0;
+        const char *name = class_getName(cls);
+        if (name) {
+            if (strstr(name, "Senri")) {
+                bits |= SNClassFlagAllowed;      // Swift 模块名前缀兜住绝大多数情况
+            } else {
+                for (int i = 0; kSenriClassNames[i]; i++) {
+                    if (strstr(name, kSenriClassNames[i])) { bits |= SNClassFlagAllowed; break; }
+                }
+            }
+            if ((name[0] == 'P' && name[1] == 'S') ||
+                strstr(name, "PreferencesListController") || strstr(name, "SettingsListController")) {
+                bits |= SNClassFlagSystem;
+            }
+        }
+        hit = @(bits);
+        [cache setObject:hit forKey:(__bridge id)(void *)cls];
+    }
+
+    unsigned bits = hit.unsignedIntValue;
+    info.allowed = (bits & SNClassFlagAllowed) ? YES : NO;
+    info.system  = (bits & SNClassFlagSystem) ? YES : NO;
+    return info;
+}
+
+static BOOL SNClassNameAllowed(Class cls) {
+    for (; cls; cls = class_getSuperclass(cls)) {
+        if (SNClassInfoFor(cls).allowed) return YES;
+    }
+    return NO;
+}
+
+#pragma mark - 当前最上层页面（30ms 内复用）
+
+static UIViewController *SNTopVisibleVCRaw(void) {
     if (![NSThread isMainThread]) return nil;
     UIWindow *key = nil, *fallback = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -135,38 +232,52 @@ static UIViewController *SNTopVisibleVC(void) {
     return vc;
 }
 
+static UIViewController *SNTopVisibleVC(void) {
+    if (![NSThread isMainThread]) return nil;
+    static UIViewController *cached = nil;
+    static NSTimeInterval at = 0;
+    NSTimeInterval now = SNNow();
+    if (cached && now - at < 0.03) return cached;
+    at = now;
+    cached = SNTopVisibleVCRaw();
+    return cached;
+}
+
+#pragma mark - 控制器判定（按代缓存，正负都缓）
+
+static NSUInteger sGeneration = 1;
+static char kSNVCKey;
+
 // 控制器是否属于 Senri：先看类名，再看它承载的视图类名 / 直接子视图类名（覆盖 SwiftUI 容器）
 static BOOL SNVCAllowed(UIViewController *vc) {
     if (!vc) return NO;
 
-    static char kCacheKey;
-    NSNumber *cached = objc_getAssociatedObject(vc, &kCacheKey);
-    if (cached && cached.boolValue) return YES;   // 只缓存命中，判否的结果不缓存（页面可能还没建完）
-
-    BOOL ok = NO;
-    for (Class cls = [vc class]; cls; cls = class_getSuperclass(cls)) {
-        if (SNClassNameAllowed(NSStringFromClass(cls))) { ok = YES; break; }
+    NSDictionary *cached = objc_getAssociatedObject(vc, &kSNVCKey);
+    if (cached && [cached[@"gen"] unsignedIntegerValue] == sGeneration) {
+        return [cached[@"ok"] boolValue];
     }
+
+    BOOL ok = SNClassNameAllowed([vc class]);
     if (!ok && vc.isViewLoaded) {
         UIView *root = vc.view;
-        if (root && SNClassNameAllowed(NSStringFromClass([root class]))) ok = YES;
+        if (root && SNClassNameAllowed([root class])) ok = YES;
         if (!ok && root) {
             for (UIView *sub in root.subviews) {
-                if (SNClassNameAllowed(NSStringFromClass([sub class]))) { ok = YES; break; }
+                if (SNClassNameAllowed([sub class])) { ok = YES; break; }
             }
         }
     }
     // SwiftUI 托管控制器：自身类名没有线索，交给“当前最上层页面”判断
-    if (!ok && [NSStringFromClass([vc class]) containsString:@"HostingController"]) {
-        UIViewController *top = SNTopVisibleVC();
-        if (top) {
-            for (Class cls = [top class]; cls; cls = class_getSuperclass(cls)) {
-                if (SNClassNameAllowed(NSStringFromClass(cls))) { ok = YES; break; }
-            }
+    if (!ok) {
+        const char *name = class_getName([vc class]);
+        if (name && strstr(name, "HostingController")) {
+            UIViewController *top = SNTopVisibleVC();
+            if (top && top != vc && SNClassNameAllowed([top class])) ok = YES;
         }
     }
 
-    if (ok) objc_setAssociatedObject(vc, &kCacheKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(vc, &kSNVCKey, @{ @"gen": @(sGeneration), @"ok": @(ok) },
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return ok;
 }
 
@@ -176,45 +287,42 @@ static BOOL SNTopAllowed(void) {
 }
 
 // 沿控制器链判定；presented / presenting 互相指向，必须带访问集合打破 A↔B 环，
-// 否则弹窗出现后双向递归会在 presented/presented 间死循环，把主线程卡住。
-static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, NSMutableSet<UIViewController *> *seen);
+// 另外给访问预算，避免大控制器树上把主线程拖住。
+static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, int *budget, NSMutableSet<UIViewController *> *seen);
 
 static BOOL SNVCChainAllowed(UIViewController *vc, int depth) {
-    return SNVCChainAllowedSeen(vc, depth, [NSMutableSet set]);
+    int budget = 32;
+    return SNVCChainAllowedSeen(vc, depth, &budget, [NSMutableSet set]);
 }
 
-static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, NSMutableSet<UIViewController *> *seen) {
+static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, int *budget, NSMutableSet<UIViewController *> *seen) {
     if (!vc || depth > 12) return NO;
+    if (--(*budget) < 0) return NO;
     if ([seen containsObject:vc]) return NO;
     [seen addObject:vc];
     if (SNVCAllowed(vc)) return YES;
-    if (SNVCChainAllowedSeen(vc.presentingViewController, depth + 1, seen)) return YES;
-    if (SNVCChainAllowedSeen(vc.presentedViewController, depth + 1, seen)) return YES;
+    if (SNVCChainAllowedSeen(vc.presentingViewController, depth + 1, budget, seen)) return YES;
+    if (SNVCChainAllowedSeen(vc.presentedViewController, depth + 1, budget, seen)) return YES;
     if ([vc isKindOfClass:[UINavigationController class]]) {
         UINavigationController *nav = (UINavigationController *)vc;
-        if (SNVCChainAllowedSeen(nav.visibleViewController, depth + 1, seen)) return YES;
-        for (UIViewController *v in nav.viewControllers) if (SNVCChainAllowedSeen(v, depth + 1, seen)) return YES;
+        if (SNVCChainAllowedSeen(nav.visibleViewController, depth + 1, budget, seen)) return YES;
+        for (UIViewController *v in nav.viewControllers) {
+            if (SNVCChainAllowedSeen(v, depth + 1, budget, seen)) return YES;
+        }
     }
     if ([vc isKindOfClass:[UITabBarController class]]) {
         UITabBarController *tab = (UITabBarController *)vc;
-        if (SNVCChainAllowedSeen(tab.selectedViewController, depth + 1, seen)) return YES;
+        if (SNVCChainAllowedSeen(tab.selectedViewController, depth + 1, budget, seen)) return YES;
     }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    for (UIViewController *child in vc.childViewControllers) {
-        if (SNVCChainAllowedSeen(child, depth + 1, seen)) return YES;
+    for (UIViewController *child in vc.children) {
+        if (SNVCChainAllowedSeen(child, depth + 1, budget, seen)) return YES;
     }
-#pragma clang diagnostic pop
     return NO;
 }
 
 static BOOL SNVCIsSystemSettings(UIViewController *vc) {
     for (Class cls = [vc class]; cls; cls = class_getSuperclass(cls)) {
-        NSString *n = NSStringFromClass(cls);
-        if ([n hasPrefix:@"PS"] || [n containsString:@"PreferencesListController"] ||
-            [n containsString:@"SettingsListController"]) {
-            return YES;
-        }
+        if (SNClassInfoFor(cls).system) return YES;
     }
     return NO;
 }
@@ -228,8 +336,8 @@ static BOOL SNVCIsThirdPartyTweak(UIViewController *vc) {
 }
 
 // 任意窗口的最上层页面里是否有 Senri（左滑动作的浮层可能挂在一个没有 rootViewController 的独立窗口上，
-// responder 链断掉，只能反查全窗口）
-static BOOL SNAnyWindowHasSenri(void) {
+// responder 链断掉，只能反查全窗口）。结果 0.08s 内复用，避免每个 label 都全窗口遍历一遍。
+static BOOL SNAnyWindowHasSenriRaw(void) {
     if (![NSThread isMainThread]) return NO;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
@@ -241,7 +349,21 @@ static BOOL SNAnyWindowHasSenri(void) {
     return NO;
 }
 
+static BOOL SNAnyWindowHasSenri(void) {
+    if (![NSThread isMainThread]) return NO;
+    static BOOL cached = NO;
+    static BOOL valid = NO;
+    static NSTimeInterval at = 0;
+    NSTimeInterval now = SNNow();
+    if (valid && now - at < 0.08) return cached;
+    at = now;
+    valid = YES;
+    cached = SNAnyWindowHasSenriRaw();
+    return cached;
+}
+
 static BOOL SNContextAllowed(UIView *view) {
+    if (!view) return NO;
     UIResponder *responder = view;
     int guard = 0;
     UIViewController *firstVC = nil;
@@ -280,7 +402,7 @@ static void SNReplaceClass(Class cls, SEL sel, IMP newImp, IMP *origOut) {
 
 #pragma mark - 视图树扫描
 
-static void SNWalkView(UIView *view);
+static void SNWalkView(UIView *view, int depth);
 
 static void SNTranslateLabelsIn(UIView *view) {
     if ([view isKindOfClass:[UILabel class]]) {
@@ -305,20 +427,20 @@ static void SNTranslateLabelsIn(UIView *view) {
     }
     if ([view isKindOfClass:[UITableViewHeaderFooterView class]]) {
         UITableViewHeaderFooterView *header = (UITableViewHeaderFooterView *)view;
-        header.textLabel.text = SNTranslate(header.textLabel.text);
+        if (header.textLabel.text.length) header.textLabel.text = SNTranslate(header.textLabel.text);
     }
 }
 
-static void SNWalkView(UIView *view) {
-    if (!view) return;
+static void SNWalkView(UIView *view, int depth) {
+    if (!view || depth > 40) return;
     SNTranslateLabelsIn(view);
-    for (UIView *sub in view.subviews) SNWalkView(sub);
+    for (UIView *sub in view.subviews) SNWalkView(sub, depth + 1);
 }
 
 static void SNTranslateBarItems(NSArray<UIBarButtonItem *> *items) {
     for (UIBarButtonItem *item in items) {
-        item.title = SNTranslate(item.title);
-        SNWalkView(item.customView);
+        if (item.title.length) item.title = SNTranslate(item.title);
+        SNWalkView(item.customView, 0);
     }
 }
 
@@ -332,6 +454,8 @@ static void SNTranslateNavigationItem(UINavigationItem *item) {
 }
 
 static void SNRescan(void) {
+    if (!SNSenriLoaded()) return;
+
     NSMutableArray<UIViewController *> *queue = [NSMutableArray array];
     NSMutableSet<UIViewController *> *seen = [NSMutableSet set];
 
@@ -355,13 +479,10 @@ static void SNRescan(void) {
             UINavigationBar *bar = vc.navigationController.navigationBar;
             if (bar) for (UINavigationItem *item in bar.items) SNTranslateNavigationItem(item);
 
-            if (vc.isViewLoaded) SNWalkView(vc.view);
+            if (vc.isViewLoaded) SNWalkView(vc.view, 0);
         }
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        for (UIViewController *child in vc.childViewControllers) [queue addObject:child];
-#pragma clang diagnostic pop
+        for (UIViewController *child in vc.children) [queue addObject:child];
         if (vc.presentedViewController) [queue addObject:vc.presentedViewController];
         if ([vc isKindOfClass:[UINavigationController class]]) {
             UINavigationController *nav = (UINavigationController *)vc;
@@ -377,6 +498,7 @@ static void SNRescan(void) {
 static void SNRescanSoon(void) {
     // 只跑立即 + 0.12s 两拍兜底（覆盖页面出现后才布局完的 cell）；
     // 不再拉长尾多拍，避免中文延迟翻出、以及多遍全树复扫造成的主线程卡顿。
+    sGeneration++;               // 让缓存里的“否”重新有机会变“是”
     static const double delays[] = {0.0, 0.12};
     for (int i = 0; i < 2; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
@@ -390,6 +512,7 @@ static void SNRescanSoon(void) {
 
 static void (*sn_orig_UILabel_setText)(id, SEL, NSString *);
 static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
+    if (!SNSenriLoaded()) return sn_orig_UILabel_setText(self, _cmd, text);
     NSString *out = text;
     if (SNContextAllowed((UIView *)self)) out = SNTranslate(text);
     sn_orig_UILabel_setText(self, _cmd, out);
@@ -399,6 +522,7 @@ static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
 
 static void (*sn_orig_UIButton_setTitle)(id, SEL, NSString *, UIControlState);
 static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlState state) {
+    if (!SNSenriLoaded()) return sn_orig_UIButton_setTitle(self, _cmd, title, state);
     NSString *out = title;
     if (SNContextAllowed((UIView *)self)) out = SNTranslate(title);
     sn_orig_UIButton_setTitle(self, _cmd, out, state);
@@ -410,17 +534,19 @@ static id (*sn_orig_UIBarButtonItem_init)(id, SEL, NSString *, UIBarButtonItemSt
 static id sn_UIBarButtonItem_init(id self, SEL _cmd, NSString *title, UIBarButtonItemStyle style, id target, SEL action) {
     // target 通常就是创建它的控制器；按 target 判定，不依赖窗口/当前页面时序。
     BOOL allow = NO;
-    if ([target isKindOfClass:[UIViewController class]]) {
-        allow = SNVCChainAllowed((UIViewController *)target, 0);
-    } else {
-        allow = SNVCChainAllowed(SNTopVisibleVC(), 0);
+    if (SNSenriLoaded()) {
+        if ([target isKindOfClass:[UIViewController class]]) {
+            allow = SNVCChainAllowed((UIViewController *)target, 0);
+        } else {
+            allow = SNVCChainAllowed(SNTopVisibleVC(), 0);
+        }
     }
     return sn_orig_UIBarButtonItem_init(self, _cmd, allow ? SNTranslate(title) : title, style, target, action);
 }
 
 static void (*sn_orig_UIBarButtonItem_setTitle)(id, SEL, NSString *);
 static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
-    if (!SNTopAllowed()) return sn_orig_UIBarButtonItem_setTitle(self, _cmd, title);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIBarButtonItem_setTitle(self, _cmd, title);
     sn_orig_UIBarButtonItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
@@ -428,7 +554,7 @@ static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
 
 static void (*sn_orig_UINavigationItem_setTitle)(id, SEL, NSString *);
 static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
-    if (!SNTopAllowed()) return sn_orig_UINavigationItem_setTitle(self, _cmd, title);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UINavigationItem_setTitle(self, _cmd, title);
     sn_orig_UINavigationItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
@@ -436,13 +562,13 @@ static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
 
 static id (*sn_orig_UIAlertController_alert)(id, SEL, NSString *, NSString *, UIAlertControllerStyle);
 static id sn_UIAlertController_alert(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
-    if (!SNTopAllowed()) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
     return sn_orig_UIAlertController_alert(self, _cmd, SNTranslate(title), SNTranslate(message), style);
 }
 
 static void (*sn_orig_UIAlertController_setMessage)(id, SEL, NSString *);
 static void sn_UIAlertController_setMessage(id self, SEL _cmd, NSString *message) {
-    if (!SNTopAllowed()) return sn_orig_UIAlertController_setMessage(self, _cmd, message);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertController_setMessage(self, _cmd, message);
     sn_orig_UIAlertController_setMessage(self, _cmd, SNTranslate(message));
 }
 
@@ -450,13 +576,13 @@ static void sn_UIAlertController_setMessage(id self, SEL _cmd, NSString *message
 
 static id (*sn_orig_UIAlertAction_action)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_action(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
-    if (!SNTopAllowed()) return sn_orig_UIAlertAction_action(self, _cmd, title, style, handler);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertAction_action(self, _cmd, title, style, handler);
     return sn_orig_UIAlertAction_action(self, _cmd, SNTranslate(title), style, handler);
 }
 
 static id (*sn_orig_UIAlertAction_init)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
-    if (!SNTopAllowed()) return sn_orig_UIAlertAction_init(self, _cmd, title, style, handler);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertAction_init(self, _cmd, title, style, handler);
     return sn_orig_UIAlertAction_init(self, _cmd, SNTranslate(title), style, handler);
 }
 
@@ -466,6 +592,7 @@ static id (*sn_orig_UIContextualAction_action)(id, SEL, UIContextualActionStyle,
 static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
     // 左滑动作的浮层挂在独立窗口上，responder 链不可靠；action 只可能出现在当前页面的左滑菜单里，
     // 这里不做页面判定，直接翻（词表里只有 36 条，不匹配就原样返回）。
+    if (!SNSenriLoaded()) return sn_orig_UIContextualAction_action(self, _cmd, style, title, handler);
     return sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
 }
 
@@ -473,14 +600,14 @@ static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyl
 
 static id (*sn_orig_UIAction_action)(id, SEL, NSString *, id, id);
 static id sn_UIAction_action(id self, SEL _cmd, NSString *title, id identifier, id handler) {
-    if (!SNTopAllowed()) return sn_orig_UIAction_action(self, _cmd, title, identifier, handler);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAction_action(self, _cmd, title, identifier, handler);
     return sn_orig_UIAction_action(self, _cmd, SNTranslate(title), identifier, handler);
 }
 
 static id (*sn_orig_UIAction_init)(id, SEL, NSString *, id, NSString *, NSUInteger, NSInteger, id);
 static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NSString *discoverabilityTitle,
                            NSUInteger attributes, NSInteger state, id handler) {
-    if (!SNTopAllowed()) {
+    if (!SNSenriLoaded() || !SNTopAllowed()) {
         return sn_orig_UIAction_init(self, _cmd, title, identifier, discoverabilityTitle, attributes, state, handler);
     }
     return sn_orig_UIAction_init(self, _cmd, SNTranslate(title), identifier, discoverabilityTitle, attributes, state, handler);
@@ -491,7 +618,8 @@ static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NS
 static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
 static void sn_UIViewController_setTitle(id self, SEL _cmd, NSString *title) {
     NSString *out = title;
-    if (![self isKindOfClass:[UINavigationController class]] &&
+    if (SNSenriLoaded() &&
+        ![self isKindOfClass:[UINavigationController class]] &&
         ![self isKindOfClass:[UITabBarController class]] &&
         SNVCAllowed((UIViewController *)self)) {
         out = SNTranslate(title);
@@ -499,10 +627,14 @@ static void sn_UIViewController_setTitle(id self, SEL _cmd, NSString *title) {
     sn_orig_UIViewController_setTitle(self, _cmd, out);
 }
 
+// 页面出现时是“自愈点”：哪怕进程门禁因为时序没打开，只要这里是 Senri 页面，立刻放行并补一遍翻译。
 static void (*sn_orig_UIViewController_viewDidAppear)(id, SEL, BOOL);
 static void sn_UIViewController_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     sn_orig_UIViewController_viewDidAppear(self, _cmd, animated);
-    if (SNVCAllowed((UIViewController *)self)) SNRescanSoon();
+    if (SNVCAllowed((UIViewController *)self)) {
+        sSenriLoaded = YES;
+        SNRescanSoon();
+    }
 }
 
 #pragma mark - 安装
@@ -553,8 +685,9 @@ __attribute__((constructor)) static void SNInstallHooks(void) {
     // 载入标记：确认 dylib 真的被注入过（Filza 可见 /var/mobile/Library/Preferences/com.senrizh.cn.plist）
     NSUserDefaults *marker = [[NSUserDefaults alloc] initWithSuiteName:@"com.senrizh.cn"];
     [marker setObject:[NSDate date] forKey:@"loadedAt"];
-    [marker setObject:@"1.3.4" forKey:@"version"];
+    [marker setObject:@"1.3.5" forKey:@"version"];
     [marker synchronize];
 
+    SNSenriLoaded();      // 先探一次，Senri 早于本 dylib 加载时立刻打开门禁
     SNRescanSoon();
 }
