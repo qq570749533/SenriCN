@@ -15,20 +15,14 @@ mkdir -p build/root/Library/MobileSubstrate/DynamicLibraries build/root/DEBIAN
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 echo "SDK: $SDK"
 
-COMMON=(-dynamiclib -arch ${ARCH} -miphoneos-version-min=14.0
-        -fobjc-arc -fblocks -O2 -fvisibility=hidden
-        -isysroot "$SDK"
-        -framework UIKit -framework Foundation -framework QuartzCore
-        -install_name "@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/SenriCN.dylib"
-        -o build/SenriCN.dylib
-        SenriCN.m SenriCNStrings.m)
-
-# roothide 上带 LC_DYLD_CHAINED_FIXUPS 的 dylib 需要同名 .roothidepatch 软链才能被 AutoPatches 重定位。
-# 优先用经典链接器产出经典 bind 表（无 chained fixups），就不需要软链；失败再回退默认链接器。
-if ! xcrun --sdk iphoneos clang "${COMMON[@]}" -Wl,-ld_classic 2>/dev/null; then
-  echo "ld_classic 不可用，回退默认链接器"
-  xcrun --sdk iphoneos clang "${COMMON[@]}"
-fi
+xcrun --sdk iphoneos clang \
+  -dynamiclib -arch ${ARCH} -miphoneos-version-min=14.0 \
+  -fobjc-arc -fblocks -O2 -fvisibility=hidden \
+  -isysroot "$SDK" \
+  -framework UIKit -framework Foundation -framework QuartzCore \
+  -install_name "@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/SenriCN.dylib" \
+  -o build/SenriCN.dylib \
+  SenriCN.m SenriCNStrings.m
 
 strip -x build/SenriCN.dylib
 ldid -S build/SenriCN.dylib
