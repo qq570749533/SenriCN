@@ -40,6 +40,7 @@ PersonalOnboardingController
 - 钩子内同步翻译；复扫只跑立即 + 0.12s 两拍兜底，不拉长尾多拍，避免中文延迟翻出和多遍全树复扫卡顿。
 - 控制器链递归带访问集合打破 presented/presented 环，弹窗后不再死循环。
 - 判定结果按 VC 关联对象缓存，只存命中；`SNTranslate` 先做 ASCII 快筛 + NSCache。
+- `SNTranslateAttr` 先检测 `NSTextAttachment`，带附件的属性串整串跳过、原样返回，避免替换正文把图标/徽标抹掉导致该行空白。
 
 ## 编译 / 出包
 

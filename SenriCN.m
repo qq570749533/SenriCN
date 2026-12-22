@@ -82,8 +82,23 @@ static NSString *SNTranslate(NSString *text) {
     return out;
 }
 
+// 属性串里带附件（图标/徽标/缩略图）时整串不碰：替换正文会把附件一起抹掉，表现就是该行空白。
+static BOOL HasAttachment(NSAttributedString *t) {
+    if (![t isKindOfClass:[NSAttributedString class]] || t.length == 0) return NO;
+    __block BOOL found = NO;
+    [t enumerateAttribute:NSAttachmentAttributeName
+                  inRange:NSMakeRange(0, t.length)
+                  options:0
+               usingBlock:^(id value, NSRange range, BOOL *stop) {
+        if (value) { found = YES; *stop = YES; }
+    }];
+    return found;
+}
+
 static NSAttributedString *SNTranslateAttr(NSAttributedString *attr) {
     if (![attr isKindOfClass:[NSAttributedString class]] || attr.length == 0) return attr;
+    // 带附件的属性串整串跳过，避免替换正文把图标/徽标抹掉导致该行空白。
+    if (HasAttachment(attr)) return attr;
     NSString *translated = SNTranslate(attr.string);
     if (translated == attr.string) return attr;
     NSMutableAttributedString *m = [attr mutableCopy];
