@@ -32,7 +32,7 @@ NotificationRecordsViewController        NotificationDetailListViewController
 NotificationBlocklistViewController      RNotificationBlocklistViewController
 SNRNotificationBlocklistViewController   ApplicationSelectorViewController
 ImageViewerController                    BulletinBoardController
-PersonalOnboardingController             UIButtonLabel
+PersonalOnboardingController
 ```
 
 ## 性能 / 延迟口径
