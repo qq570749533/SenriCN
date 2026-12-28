@@ -210,36 +210,11 @@ static SNClassInfo SNClassInfoFor(Class cls) {
     return info;
 }
 
-// 最终判定（自身+超类链）按 Class 指针缓存：类层级进程内不变，结果可永久复用，
-// 热路径免超类链遍历与 NSMapTable/NSNumber 分配。表满后不再写入（退化为逐次判定）。
-#define kSNAllowedCacheCap 512
-static Class sAllowedKeys[kSNAllowedCacheCap];
-static BOOL sAllowedVals[kSNAllowedCacheCap];
-static size_t sAllowedCount = 0;
-
 static BOOL SNClassNameAllowed(Class cls) {
-    if (!cls) return NO;
-    for (size_t i = 0; i < sAllowedCount; i++) {
-        if (sAllowedKeys[i] == cls) return sAllowedVals[i];
+    for (; cls; cls = class_getSuperclass(cls)) {
+        if (SNClassInfoFor(cls).allowed) return YES;
     }
-    BOOL ok = NO;
-    for (Class c = cls; c; c = class_getSuperclass(c)) {
-        if (SNClassInfoFor(c).allowed) { ok = YES; break; }
-    }
-    if (sAllowedCount < kSNAllowedCacheCap) {
-        sAllowedKeys[sAllowedCount] = cls;
-        sAllowedVals[sAllowedCount] = ok;
-        sAllowedCount++;
-    }
-    return ok;
-}
-
-// 文本命中前置的统一入口：SNTranslate 已含长度/CJK(非ASCII)快筛 + 正负缓存，
-// 未命中返回原文（指针或等值）。调用方先翻、命中才做页面判定，未命中零 VC 树遍历。
-static NSString *SNTranslatedOrNil(NSString *text) {
-    NSString *out = SNTranslate(text);
-    if (!out || out == text || [out isEqualToString:text]) return nil;
-    return out;
+    return NO;
 }
 
 #pragma mark - 当前最上层页面（30ms 内复用）
@@ -570,8 +545,8 @@ static void SNRescanSoon(void) {
 static void (*sn_orig_UILabel_setText)(id, SEL, NSString *);
 static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
     if (!SNSenriLoaded()) return sn_orig_UILabel_setText(self, _cmd, text);
-    NSString *out = SNTranslatedOrNil(text);
-    if (!out || !SNContextAllowed((UIView *)self)) out = text;
+    NSString *out = text;
+    if (SNContextAllowed((UIView *)self)) out = SNTranslate(text);
     sn_orig_UILabel_setText(self, _cmd, out);
 }
 
@@ -580,8 +555,8 @@ static void sn_UILabel_setText(id self, SEL _cmd, NSString *text) {
 static void (*sn_orig_UIButton_setTitle)(id, SEL, NSString *, UIControlState);
 static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlState state) {
     if (!SNSenriLoaded()) return sn_orig_UIButton_setTitle(self, _cmd, title, state);
-    NSString *out = SNTranslatedOrNil(title);
-    if (!out || !SNContextAllowed((UIView *)self)) out = title;
+    NSString *out = title;
+    if (SNContextAllowed((UIView *)self)) out = SNTranslate(title);
     sn_orig_UIButton_setTitle(self, _cmd, out, state);
 }
 
@@ -590,59 +565,57 @@ static void sn_UIButton_setTitle(id self, SEL _cmd, NSString *title, UIControlSt
 static id (*sn_orig_UIBarButtonItem_init)(id, SEL, NSString *, UIBarButtonItemStyle, id, SEL);
 static id sn_UIBarButtonItem_init(id self, SEL _cmd, NSString *title, UIBarButtonItemStyle style, id target, SEL action) {
     // target 通常就是创建它的控制器；按 target 判定，不依赖窗口/当前页面时序。
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    if (out) {
-        BOOL allow = [target isKindOfClass:[UIViewController class]]
-            ? SNVCChainAllowed((UIViewController *)target, 0)
-            : SNVCChainAllowed(SNTopVisibleVC(), 0);
-        if (!allow) out = nil;
+    BOOL allow = NO;
+    if (SNSenriLoaded()) {
+        if ([target isKindOfClass:[UIViewController class]]) {
+            allow = SNVCChainAllowed((UIViewController *)target, 0);
+        } else {
+            allow = SNVCChainAllowed(SNTopVisibleVC(), 0);
+        }
     }
-    return sn_orig_UIBarButtonItem_init(self, _cmd, out ?: title, style, target, action);
+    return sn_orig_UIBarButtonItem_init(self, _cmd, allow ? SNTranslate(title) : title, style, target, action);
 }
 
 static void (*sn_orig_UIBarButtonItem_setTitle)(id, SEL, NSString *);
 static void sn_UIBarButtonItem_setTitle(id self, SEL _cmd, NSString *title) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    sn_orig_UIBarButtonItem_setTitle(self, _cmd, (out && SNTopAllowed()) ? out : title);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIBarButtonItem_setTitle(self, _cmd, title);
+    sn_orig_UIBarButtonItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
 #pragma mark - UINavigationItem setTitle:
 
 static void (*sn_orig_UINavigationItem_setTitle)(id, SEL, NSString *);
 static void sn_UINavigationItem_setTitle(id self, SEL _cmd, NSString *title) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    sn_orig_UINavigationItem_setTitle(self, _cmd, (out && SNTopAllowed()) ? out : title);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UINavigationItem_setTitle(self, _cmd, title);
+    sn_orig_UINavigationItem_setTitle(self, _cmd, SNTranslate(title));
 }
 
 #pragma mark - UIAlertController
 
 static id (*sn_orig_UIAlertController_alert)(id, SEL, NSString *, NSString *, UIAlertControllerStyle);
 static id sn_UIAlertController_alert(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
-    if (!SNSenriLoaded()) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
-    NSString *t = SNTranslatedOrNil(title);
-    NSString *m = SNTranslatedOrNil(message);
-    if ((!t && !m) || !SNTopAllowed()) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
-    return sn_orig_UIAlertController_alert(self, _cmd, t ?: title, m ?: message, style);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertController_alert(self, _cmd, title, message, style);
+    return sn_orig_UIAlertController_alert(self, _cmd, SNTranslate(title), SNTranslate(message), style);
 }
 
 static void (*sn_orig_UIAlertController_setMessage)(id, SEL, NSString *);
 static void sn_UIAlertController_setMessage(id self, SEL _cmd, NSString *message) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(message) : nil;
-    sn_orig_UIAlertController_setMessage(self, _cmd, (out && SNTopAllowed()) ? out : message);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertController_setMessage(self, _cmd, message);
+    sn_orig_UIAlertController_setMessage(self, _cmd, SNTranslate(message));
 }
 
 #pragma mark - UIAlertAction
 
 static id (*sn_orig_UIAlertAction_action)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_action(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    return sn_orig_UIAlertAction_action(self, _cmd, (out && SNTopAllowed()) ? out : title, style, handler);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertAction_action(self, _cmd, title, style, handler);
+    return sn_orig_UIAlertAction_action(self, _cmd, SNTranslate(title), style, handler);
 }
 
 static id (*sn_orig_UIAlertAction_init)(id, SEL, NSString *, UIAlertActionStyle, id);
 static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActionStyle style, id handler) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    return sn_orig_UIAlertAction_init(self, _cmd, (out && SNTopAllowed()) ? out : title, style, handler);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAlertAction_init(self, _cmd, title, style, handler);
+    return sn_orig_UIAlertAction_init(self, _cmd, SNTranslate(title), style, handler);
 }
 
 #pragma mark - UIContextualAction
@@ -659,28 +632,29 @@ static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyl
 
 static id (*sn_orig_UIAction_action)(id, SEL, NSString *, id, id);
 static id sn_UIAction_action(id self, SEL _cmd, NSString *title, id identifier, id handler) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    return sn_orig_UIAction_action(self, _cmd, (out && SNTopAllowed()) ? out : title, identifier, handler);
+    if (!SNSenriLoaded() || !SNTopAllowed()) return sn_orig_UIAction_action(self, _cmd, title, identifier, handler);
+    return sn_orig_UIAction_action(self, _cmd, SNTranslate(title), identifier, handler);
 }
 
 static id (*sn_orig_UIAction_init)(id, SEL, NSString *, id, NSString *, NSUInteger, NSInteger, id);
 static id sn_UIAction_init(id self, SEL _cmd, NSString *title, id identifier, NSString *discoverabilityTitle,
                            NSUInteger attributes, NSInteger state, id handler) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    return sn_orig_UIAction_init(self, _cmd, (out && SNTopAllowed()) ? out : title,
-                                 identifier, discoverabilityTitle, attributes, state, handler);
+    if (!SNSenriLoaded() || !SNTopAllowed()) {
+        return sn_orig_UIAction_init(self, _cmd, title, identifier, discoverabilityTitle, attributes, state, handler);
+    }
+    return sn_orig_UIAction_init(self, _cmd, SNTranslate(title), identifier, discoverabilityTitle, attributes, state, handler);
 }
 
 #pragma mark - UIViewController
 
 static void (*sn_orig_UIViewController_setTitle)(id, SEL, NSString *);
 static void sn_UIViewController_setTitle(id self, SEL _cmd, NSString *title) {
-    NSString *out = SNSenriLoaded() ? SNTranslatedOrNil(title) : nil;
-    if (!out ||
-        [self isKindOfClass:[UINavigationController class]] ||
-        [self isKindOfClass:[UITabBarController class]] ||
-        !SNVCAllowed((UIViewController *)self)) {
-        out = title;
+    NSString *out = title;
+    if (SNSenriLoaded() &&
+        ![self isKindOfClass:[UINavigationController class]] &&
+        ![self isKindOfClass:[UITabBarController class]] &&
+        SNVCAllowed((UIViewController *)self)) {
+        out = SNTranslate(title);
     }
     sn_orig_UIViewController_setTitle(self, _cmd, out);
 }

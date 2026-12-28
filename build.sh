@@ -2,7 +2,6 @@
 # SenriCN 构建脚本
 # 直接用 clang 编单切片 arm64e dylib，再手搓 deb。
 # 不用 Theos / Logos，因此不链接 CydiaSubstrate —— rootless / roothide（/var/jb、.jbroot）下都能加载。
-# 免 brew：签名用系统 codesign（代替 ldid），打包用 scripts/pack-deb.sh（代替 dpkg-deb）。
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -26,7 +25,7 @@ xcrun --sdk iphoneos clang \
   SenriCN.m SenriCNStrings.m
 
 strip -x build/SenriCN.dylib
-codesign -f -s - --digest-algorithm sha256 -i SenriCN.dylib build/SenriCN.dylib
+ldid -S build/SenriCN.dylib
 chmod 755 build/SenriCN.dylib
 
 cp build/SenriCN.dylib SenriCN.plist build/root/Library/MobileSubstrate/DynamicLibraries/
@@ -34,5 +33,6 @@ cp control build/root/DEBIAN/control
 chmod 644 build/root/DEBIAN/control
 chmod 755 build/root/DEBIAN
 
-sh scripts/pack-deb.sh build/root "$OUT"
+dpkg-deb -Zxz -b build/root "$OUT"
 echo "== built $OUT"
+dpkg-deb -c "$OUT"
