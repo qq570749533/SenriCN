@@ -330,17 +330,17 @@ static BOOL SNTopAllowed(void) {
 // 沿控制器链判定；presented / presenting 互相指向，必须带访问集合打破 A↔B 环，
 // 另外给访问预算，避免大控制器树上把主线程拖住。
 static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, int *budget,
-                                 UIViewController **seen, int *seenCount);
+                                 __unsafe_unretained UIViewController **seen, int *seenCount);
 
 static BOOL SNVCChainAllowed(UIViewController *vc, int depth) {
     int budget = 32;
-    UIViewController *seen[64];   // 栈上小数组，不再每次判定分配 NSMutableSet
+    __unsafe_unretained UIViewController *seen[64];   // 栈上小数组，不再每次判定分配 NSMutableSet
     int seenCount = 0;
     return SNVCChainAllowedSeen(vc, depth, &budget, seen, &seenCount);
 }
 
 static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, int *budget,
-                                 UIViewController **seen, int *seenCount) {
+                                 __unsafe_unretained UIViewController **seen, int *seenCount) {
     if (!vc || depth > 12) return NO;
     if (--(*budget) < 0) return NO;
     for (int i = 0; i < *seenCount; i++) if (seen[i] == vc) return NO;
