@@ -327,6 +327,26 @@ static BOOL SNTopAllowed(void) {
     return SNVCAllowed(SNTopVisibleVC());
 }
 
+// 左滑动作专用：顶层页自身或其子控制器（嵌入式/SwiftUI 托管）属于 Senri 才算。
+// 只往子控制器方向找，不查导航栈下层/presenting 链——Senri 页压在栈底时，
+// 当前系统页的左滑动作不能跟着被译。
+static BOOL SNVCOrChildAllowed(UIViewController *vc, int depth, int *budget) {
+    if (!vc || depth > 6 || --(*budget) < 0) return NO;
+    if (SNVCAllowed(vc)) return YES;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIViewController *child in vc.childViewControllers) {
+        if (SNVCOrChildAllowed(child, depth + 1, budget)) return YES;
+    }
+#pragma clang diagnostic pop
+    return NO;
+}
+
+static BOOL SNTopOrChildAllowed(void) {
+    int budget = 32;
+    return SNVCOrChildAllowed(SNTopVisibleVC(), 0, &budget);
+}
+
 // 沿控制器链判定；presented / presenting 互相指向，必须带访问集合打破 A↔B 环，
 // 另外给访问预算，避免大控制器树上把主线程拖住。
 static BOOL SNVCChainAllowedSeen(UIViewController *vc, int depth, int *budget,
@@ -438,18 +458,50 @@ static BOOL SNContextAllowed(UIView *view) {
 
 #pragma mark - Hook 工具
 
+// 方法归属校验：class_getInstanceMethod/class_getClassMethod 会返回继承来的方法，
+// 对它直接 method_setImplementation 改的是超类实现，污染全体子类
+// （如 UIBarButtonItem 的 setTitle: 实际归 UIBarItem，UITabBarItem 也会被挂上）。
+// 归属本类才原地替换；继承来的用 class_addMethod 在本类加垫层，orig 仍指向超类实现。
+// orig 已有值说明装过一次，直接返回防 orig 指向自己的钩子造成递归。
+static BOOL SNClassOwnsMethod(Class cls, SEL sel) {
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < n; i++) {
+        if (method_getName(ms[i]) == sel) { found = YES; break; }
+    }
+    free(ms);
+    return found;
+}
+
 static void SNReplaceInstance(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+    if (!cls || (origOut && *origOut)) return;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
-    if (origOut) *origOut = method_getImplementation(m);
-    method_setImplementation(m, newImp);
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == newImp) return;
+    if (SNClassOwnsMethod(cls, sel)) {
+        if (origOut) *origOut = orig;
+        method_setImplementation(m, newImp);
+    } else if (class_addMethod(cls, sel, newImp, method_getTypeEncoding(m))) {
+        if (origOut) *origOut = orig;
+    }
+    // 垫层加不上就不装，绝不退回去改超类；钩子没装上 orig 也不会被调用
 }
 
 static void SNReplaceClass(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+    if (!cls || (origOut && *origOut)) return;
     Method m = class_getClassMethod(cls, sel);
     if (!m) return;
-    if (origOut) *origOut = method_getImplementation(m);
-    method_setImplementation(m, newImp);
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == newImp) return;
+    Class meta = object_getClass(cls);
+    if (SNClassOwnsMethod(meta, sel)) {
+        if (origOut) *origOut = orig;
+        method_setImplementation(m, newImp);
+    } else if (class_addMethod(meta, sel, newImp, method_getTypeEncoding(m))) {
+        if (origOut) *origOut = orig;
+    }
 }
 
 #pragma mark - 视图树扫描
@@ -663,10 +715,12 @@ static id sn_UIAlertAction_init(id self, SEL _cmd, NSString *title, UIAlertActio
 
 static id (*sn_orig_UIContextualAction_action)(id, SEL, UIContextualActionStyle, NSString *, id);
 static id sn_UIContextualAction_action(id self, SEL _cmd, UIContextualActionStyle style, NSString *title, id handler) {
-    // 左滑动作的浮层挂在独立窗口上，responder 链不可靠；action 只可能出现在当前页面的左滑菜单里，
-    // 这里不做页面判定，直接翻（词表里只有 36 条，不匹配就原样返回）。
+    // 左滑动作创建时当前页就是发起滑动的那页（浮层挂独立窗口只影响显示，不影响创建时机），
+    // 所以按顶层页判定：不判的话 Preferences 里所有页面的 Remove/Delete 等通用词都会被译。
     if (!SNSenriLoaded()) return sn_orig_UIContextualAction_action(self, _cmd, style, title, handler);
-    return sn_orig_UIContextualAction_action(self, _cmd, style, SNTranslate(title), handler);
+    NSString *out = SNTranslate(title);
+    if (SNIsMiss(out, title) || !SNTopOrChildAllowed()) out = title;
+    return sn_orig_UIContextualAction_action(self, _cmd, style, out, handler);
 }
 
 #pragma mark - UIAction
