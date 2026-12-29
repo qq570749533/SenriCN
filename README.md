@@ -18,8 +18,9 @@ SenriCNStrings.h/.m  词表（改词只改这里）
 strings.tsv          词表源文件（对照 / 批量校对用）
 SenriCN.plist        Filter → Bundles → com.apple.Preferences
 control              deb 元数据
-build.sh             clang 编译 + dpkg-deb 打包
-.github/workflows/build.yml   CI：macos-latest，产物 artifact `SenriCN-deb`
+build.sh             clang 编译 + codesign 签名 + pack-deb 打包
+scripts/pack-deb.sh  免 brew/dpkg 打包
+.github/workflows/build.yml   CI：macos-15-intel 免 brew，产物 artifact `SenriCN-deb`
 reference/           上游原版二进制存档（不参与打包，仅对照）
 ```
 
@@ -46,7 +47,7 @@ PersonalOnboardingController
 
 ```bash
 brew install ldid dpkg
-bash build.sh          # 产物 com.senrizh.cn_<Version>_iphoneos-arm64e.deb
+bash build.sh          # 产物 packages/com.senrizh.cn_<Version>_iphoneos-arm64e.deb
 ```
 
 CI 跑同一条命令，产物在 Actions 的 `SenriCN-deb` artifact 里。
