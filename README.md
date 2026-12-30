@@ -1,4 +1,16 @@
-# SenriCN
+# Senri简体中文包
+
+Senri简体中文包：Senri 设置界面简体中文汉化（thin arm64e / RootHide）
+
+## 基本信息
+
+- 包名：`com.senrizh.cn`
+- 当前版本：`1.3.8`
+- 架构：`iphoneos-arm64e`
+- 依赖：`mobilesubstrate, firmware (>= 14.0)`
+- 构建：GitHub Actions，Intel 免 brew（macos-15-intel）
+
+## 详细说明
 
 Senri（`com.sini.senri`，iOS 通知记录插件）的简体中文汉化，注入 `com.apple.Preferences`。
 
